@@ -61,8 +61,6 @@ RUN set -eux; \
     llvm-dev \
     libc6-dev \
     libicu-dev \
-    libgeos-dev \
-    librttopo-dev \
     postgresql-${PG_MAJOR} \
     postgresql-server-dev-${PG_MAJOR}; \
   apt-get install -y --no-install-recommends \

@@ -43,6 +43,23 @@ for pg in "${PG_VERSION_LIST[@]}"; do
     --no-default-features \
     --pg-config "$pg_config"
 
+  # Rebuild the runtime shared library without schema-generation sections so the
+  # linker can garbage-collect unused framework code while preserving all SQL wrappers.
+  target_dir="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
+  env -u OUT_DIR -u PGRX_PG_CONFIG_AS_ENV \
+    cargo rustc \
+      --release \
+      --lib \
+      --features "pg$pg,pgrx/no-schema-generation" \
+      --no-default-features \
+      -- -C link-arg=-Wl,--gc-sections
+
+  runtime_so="$target_dir/release/libpg_eviltransform.so"
+  if [[ ! -f "$runtime_so" ]]; then
+    echo "missing rebuilt shared library at $runtime_so" >&2
+    exit 1
+  fi
+
   ext_dir="/usr/share/postgresql/$pg/extension"
   lib_dir="/usr/lib/postgresql/$pg/lib"
   if [[ ! -d "$ext_dir" || ! -d "$lib_dir" ]]; then
@@ -66,7 +83,13 @@ for pg in "${PG_VERSION_LIST[@]}"; do
     "$deb_root/usr/lib/postgresql/$pg/lib"
 
   cp "$ROOT_DIR/src/pg_eviltransform.control" "$deb_root/usr/share/postgresql/$pg/extension/pg_eviltransform.control"
-  cp "$lib_dir/pg_eviltransform.so" "$deb_root/usr/lib/postgresql/$pg/lib/"
+  staged_so="$deb_root/usr/lib/postgresql/$pg/lib/pg_eviltransform.so"
+  cp "$runtime_so" "$staged_so"
+  if command -v strip >/dev/null 2>&1; then
+    strip --strip-unneeded "$staged_so"
+  elif command -v llvm-strip >/dev/null 2>&1; then
+    llvm-strip --strip-unneeded "$staged_so"
+  fi
   cp "${sql_files[@]}" "$deb_root/usr/share/postgresql/$pg/extension/"
 
   upgrade_files=("$ext_dir"/pg_eviltransform--*--*.sql)
@@ -91,6 +114,6 @@ Description: transformation of bd09, gcj02 and other coordinate supported by pos
 CONTROL
 
   out_deb="$OUT_DIR/postgresql-${pg}-pg-eviltransform_${EXT_VERSION}_trixie_${ARCH}.deb"
-  dpkg-deb --build "$deb_root" "$out_deb"
+  dpkg-deb -Zxz -z9 --build "$deb_root" "$out_deb"
   echo "[package] wrote $out_deb"
 done

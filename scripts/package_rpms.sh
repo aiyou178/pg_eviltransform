@@ -51,6 +51,7 @@ for deb in "${DEBS[@]}"; do
     --architecture "$RPM_ARCH" \
     --maintainer "Liang Zhanzhao <liangzhanzhao1985@gmail.com>" \
     --description "transformation of bd09, gcj02 and other coordinate supported by postgis ST_Transform" \
+    --rpm-compression xz \
     --chdir "$root" \
     --package "$OUT_DIR" \
     usr

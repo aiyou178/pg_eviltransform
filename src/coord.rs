@@ -1,10 +1,32 @@
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 const EARTH_R: f64 = 6_378_137.0;
 const EE: f64 = 0.006_693_421_622_965_943_23;
-const X_PI: f64 = PI * 3000.0 / 180.0;
+const X_PI_OVER_PI: f64 = 3000.0 / 180.0;
+const DEG_TO_RAD: f64 = PI / 180.0;
+const LAT_SCALE: f64 = 180.0 / (EARTH_R * (1.0 - EE) * PI);
+const LNG_SCALE: f64 = 180.0 / (EARTH_R * PI);
 
-#[derive(Clone, Copy, Debug)]
+const ROUND_MAGIC: f64 = 6_755_399_441_055_744.0;
+
+const S1: f64 = -1.0 / 6.0;
+const S2: f64 = 1.0 / 120.0;
+const S3: f64 = -1.0 / 5_040.0;
+const S4: f64 = 1.0 / 362_880.0;
+const S5: f64 = -1.0 / 39_916_800.0;
+const S6: f64 = 1.0 / 6_227_020_800.0;
+const S7: f64 = -1.0 / 1_307_674_368_000.0;
+
+const C1: f64 = -0.5;
+const C2: f64 = 1.0 / 24.0;
+const C3: f64 = -1.0 / 720.0;
+const C4: f64 = 1.0 / 40_320.0;
+const C5: f64 = -1.0 / 3_628_800.0;
+const C6: f64 = 1.0 / 479_001_600.0;
+const C7: f64 = -1.0 / 87_178_291_200.0;
+const C8: f64 = 1.0 / 20_922_789_888_000.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransformKind {
     Wgs2Gcj,
     Gcj2Wgs,
@@ -15,91 +37,574 @@ pub enum TransformKind {
 }
 
 #[inline(always)]
-fn out_of_china(lat: f64, lng: f64) -> bool {
-    !(lng >= 72.004 && lng <= 137.8347 && lat >= 0.8293 && lat <= 55.8271)
+fn in_china(lat: f64, lng: f64) -> bool {
+    lng >= 72.004 && lng <= 137.8347 && lat >= 0.8293 && lat <= 55.8271
+}
+
+#[cfg(target_arch = "aarch64")]
+mod simd {
+    use core::arch::aarch64::*;
+
+    #[derive(Clone, Copy)]
+    #[repr(transparent)]
+    pub struct F64x2(pub float64x2_t);
+
+    impl F64x2 {
+        #[inline(always)]
+        pub fn splat(val: f64) -> Self {
+            unsafe { Self(vdupq_n_f64(val)) }
+        }
+
+        #[inline(always)]
+        pub fn new(lo: f64, hi: f64) -> Self {
+            let arr = [lo, hi];
+            unsafe { Self(vld1q_f64(arr.as_ptr())) }
+        }
+
+        #[inline(always)]
+        pub fn to_array(self) -> [f64; 2] {
+            let mut out = [0.0; 2];
+            unsafe { vst1q_f64(out.as_mut_ptr(), self.0) };
+            out
+        }
+
+        #[inline(always)]
+        pub fn add(self, rhs: Self) -> Self {
+            unsafe { Self(vaddq_f64(self.0, rhs.0)) }
+        }
+
+        #[inline(always)]
+        pub fn sub(self, rhs: Self) -> Self {
+            unsafe { Self(vsubq_f64(self.0, rhs.0)) }
+        }
+
+        #[inline(always)]
+        pub fn mul(self, rhs: Self) -> Self {
+            unsafe { Self(vmulq_f64(self.0, rhs.0)) }
+        }
+
+        #[inline(always)]
+        pub fn div(self, rhs: Self) -> Self {
+            unsafe { Self(vdivq_f64(self.0, rhs.0)) }
+        }
+
+        #[inline(always)]
+        pub fn fma(self, mul_rhs: Self, add_rhs: Self) -> Self {
+            unsafe { Self(vfmaq_f64(add_rhs.0, self.0, mul_rhs.0)) }
+        }
+
+        #[inline(always)]
+        pub fn sqrt(self) -> Self {
+            unsafe { Self(vsqrtq_f64(self.0)) }
+        }
+
+        #[inline(always)]
+        pub fn abs(self) -> Self {
+            unsafe { Self(vabsq_f64(self.0)) }
+        }
+
+        #[inline(always)]
+        pub fn sincospi_select(
+            s: Self,
+            c: Self,
+            rounded_magic: Self,
+        ) -> (Self, Self) {
+            unsafe {
+                let bits = vreinterpretq_u64_f64(rounded_magic.0);
+                let one = vdupq_n_u64(1);
+                let two = vdupq_n_u64(2);
+                let swap_mask = vtstq_u64(bits, one);
+                let sin_sign = vshlq_n_u64::<62>(vandq_u64(bits, two));
+                let cos_sign = vshlq_n_u64::<62>(vandq_u64(vaddq_u64(bits, one), two));
+                let s_sel = vbslq_f64(swap_mask, c.0, s.0);
+                let c_sel = vbslq_f64(swap_mask, s.0, c.0);
+                let sin_out = vreinterpretq_f64_u64(veorq_u64(vreinterpretq_u64_f64(s_sel), sin_sign));
+                let cos_out = vreinterpretq_f64_u64(veorq_u64(vreinterpretq_u64_f64(c_sel), cos_sign));
+                (Self(sin_out), Self(cos_out))
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod simd {
+    use core::arch::x86_64::*;
+
+    #[derive(Clone, Copy)]
+    #[repr(transparent)]
+    pub struct F64x2(pub __m128d);
+
+    impl F64x2 {
+        #[inline(always)]
+        pub fn splat(val: f64) -> Self {
+            unsafe { Self(_mm_set1_pd(val)) }
+        }
+
+        #[inline(always)]
+        pub fn new(lo: f64, hi: f64) -> Self {
+            unsafe { Self(_mm_set_pd(hi, lo)) }
+        }
+
+        #[inline(always)]
+        pub fn to_array(self) -> [f64; 2] {
+            let mut out = [0.0; 2];
+            unsafe { _mm_storeu_pd(out.as_mut_ptr(), self.0) };
+            out
+        }
+
+        #[inline(always)]
+        pub fn add(self, rhs: Self) -> Self {
+            unsafe { Self(_mm_add_pd(self.0, rhs.0)) }
+        }
+
+        #[inline(always)]
+        pub fn sub(self, rhs: Self) -> Self {
+            unsafe { Self(_mm_sub_pd(self.0, rhs.0)) }
+        }
+
+        #[inline(always)]
+        pub fn mul(self, rhs: Self) -> Self {
+            unsafe { Self(_mm_mul_pd(self.0, rhs.0)) }
+        }
+
+        #[inline(always)]
+        pub fn div(self, rhs: Self) -> Self {
+            unsafe { Self(_mm_div_pd(self.0, rhs.0)) }
+        }
+
+        #[inline(always)]
+        pub fn fma(self, mul_rhs: Self, add_rhs: Self) -> Self {
+            self.mul(mul_rhs).add(add_rhs)
+        }
+
+        #[inline(always)]
+        pub fn sqrt(self) -> Self {
+            unsafe { Self(_mm_sqrt_pd(self.0)) }
+        }
+
+        #[inline(always)]
+        pub fn abs(self) -> Self {
+            unsafe {
+                let mask = _mm_castsi128_pd(_mm_set1_epi64x(0x7FFF_FFFF_FFFF_FFFFu64 as i64));
+                Self(_mm_and_pd(self.0, mask))
+            }
+        }
+
+        #[inline(always)]
+        pub fn sincospi_select(
+            s: Self,
+            c: Self,
+            rounded_magic: Self,
+        ) -> (Self, Self) {
+            unsafe {
+                let bits = _mm_castpd_si128(rounded_magic.0);
+                let one = _mm_set1_epi64x(1);
+                let two = _mm_set1_epi64x(2);
+                let zero = _mm_setzero_si128();
+                let swap_bit = _mm_and_si128(bits, one);
+                let swap_mask_i = _mm_sub_epi64(zero, swap_bit);
+                let swap_mask = _mm_castsi128_pd(swap_mask_i);
+                let sin_sign = _mm_castsi128_pd(_mm_slli_epi64::<62>(_mm_and_si128(bits, two)));
+                let cos_sign = _mm_castsi128_pd(_mm_slli_epi64::<62>(_mm_and_si128(
+                    _mm_add_epi64(bits, one),
+                    two,
+                )));
+                let s_sel = _mm_or_pd(_mm_and_pd(swap_mask, c.0), _mm_andnot_pd(swap_mask, s.0));
+                let c_sel = _mm_or_pd(_mm_and_pd(swap_mask, s.0), _mm_andnot_pd(swap_mask, c.0));
+                (Self(_mm_xor_pd(s_sel, sin_sign)), Self(_mm_xor_pd(c_sel, cos_sign)))
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+mod simd {
+    #[derive(Clone, Copy)]
+    pub struct F64x2(pub [f64; 2]);
+
+    impl F64x2 {
+        #[inline(always)]
+        pub fn splat(val: f64) -> Self {
+            Self([val, val])
+        }
+
+        #[inline(always)]
+        pub fn new(lo: f64, hi: f64) -> Self {
+            Self([lo, hi])
+        }
+
+        #[inline(always)]
+        pub fn to_array(self) -> [f64; 2] {
+            self.0
+        }
+
+        #[inline(always)]
+        pub fn add(self, rhs: Self) -> Self {
+            Self([self.0[0] + rhs.0[0], self.0[1] + rhs.0[1]])
+        }
+
+        #[inline(always)]
+        pub fn sub(self, rhs: Self) -> Self {
+            Self([self.0[0] - rhs.0[0], self.0[1] - rhs.0[1]])
+        }
+
+        #[inline(always)]
+        pub fn mul(self, rhs: Self) -> Self {
+            Self([self.0[0] * rhs.0[0], self.0[1] * rhs.0[1]])
+        }
+
+        #[inline(always)]
+        pub fn div(self, rhs: Self) -> Self {
+            Self([self.0[0] / rhs.0[0], self.0[1] / rhs.0[1]])
+        }
+
+        #[inline(always)]
+        pub fn fma(self, mul_rhs: Self, add_rhs: Self) -> Self {
+            Self([
+                self.0[0].mul_add(mul_rhs.0[0], add_rhs.0[0]),
+                self.0[1].mul_add(mul_rhs.0[1], add_rhs.0[1]),
+            ])
+        }
+
+        #[inline(always)]
+        pub fn sqrt(self) -> Self {
+            Self([self.0[0].sqrt(), self.0[1].sqrt()])
+        }
+
+        #[inline(always)]
+        pub fn abs(self) -> Self {
+            Self([self.0[0].abs(), self.0[1].abs()])
+        }
+
+        #[inline(always)]
+        pub fn sincospi_select(
+            s: Self,
+            c: Self,
+            rounded_magic: Self,
+        ) -> (Self, Self) {
+            let mut sin_out = [0.0; 2];
+            let mut cos_out = [0.0; 2];
+            for idx in 0..2 {
+                let q = rounded_magic.0[idx].to_bits() & 3;
+                let (sv, cv) = match q {
+                    0 => (s.0[idx], c.0[idx]),
+                    1 => (c.0[idx], -s.0[idx]),
+                    2 => (-s.0[idx], -c.0[idx]),
+                    _ => (-c.0[idx], s.0[idx]),
+                };
+                sin_out[idx] = sv;
+                cos_out[idx] = cv;
+            }
+            (Self(sin_out), Self(cos_out))
+        }
+    }
+}
+
+use simd::F64x2;
+
+#[inline(always)]
+fn sincos_poly_x2(a: F64x2) -> (F64x2, F64x2) {
+    let a2 = a.mul(a);
+    let a4 = a2.mul(a2);
+    let a8 = a4.mul(a4);
+
+    let s_lo = a2
+        .fma(F64x2::splat(S3), F64x2::splat(S2))
+        .fma(a4, a2.fma(F64x2::splat(S1), F64x2::splat(1.0)));
+    let s_hi = a2
+        .fma(F64x2::splat(S7), F64x2::splat(S6))
+        .fma(a4, a2.fma(F64x2::splat(S5), F64x2::splat(S4)));
+    let sin_val = a.mul(s_hi.fma(a8, s_lo));
+
+    let c_lo = a2
+        .fma(F64x2::splat(C3), F64x2::splat(C2))
+        .fma(a4, a2.fma(F64x2::splat(C1), F64x2::splat(1.0)));
+    let c_hi = a2
+        .fma(F64x2::splat(C7), F64x2::splat(C6))
+        .fma(a4, a2.fma(F64x2::splat(C5), F64x2::splat(C4)));
+    let c_tail = a8.mul(a8).mul(F64x2::splat(C8));
+    let cos_val = c_hi.fma(a8, c_lo).add(c_tail);
+
+    (sin_val, cos_val)
 }
 
 #[inline(always)]
-fn transform(x: f64, y: f64) -> (f64, f64) {
-    let xy = x * y;
+fn sincospi_x2(t: F64x2) -> (F64x2, F64x2) {
+    let magic = F64x2::splat(ROUND_MAGIC);
+    let u = t.add(t);
+    let rounded_magic = u.add(magic);
+    let k2 = rounded_magic.sub(magic);
+    let frac = F64x2::splat(-0.5).fma(k2, t);
+    let angle = frac.mul(F64x2::splat(PI));
+    let (s, c) = sincos_poly_x2(angle);
+    F64x2::sincospi_select(s, c, rounded_magic)
+}
+
+#[inline(always)]
+fn sincos_lat_china_scalar(lat: f64) -> (f64, f64) {
+    let angle = (lat - 45.0) * DEG_TO_RAD;
+    let a2 = angle * angle;
+    let a4 = a2 * a2;
+    let a8 = a4 * a4;
+    let s_lo = a2.mul_add(S3, S2).mul_add(a4, a2.mul_add(S1, 1.0));
+    let s_hi = a2.mul_add(S7, S6).mul_add(a4, a2.mul_add(S5, S4));
+    let sa = angle * s_hi.mul_add(a8, s_lo);
+
+    let c_lo = a2.mul_add(C3, C2).mul_add(a4, a2.mul_add(C1, 1.0));
+    let c_hi = a2.mul_add(C7, C6).mul_add(a4, a2.mul_add(C5, C4));
+    let ca = c_hi.mul_add(a8, c_lo) + a8 * a8 * C8;
+
+    ((ca + sa) * FRAC_1_SQRT_2, (ca - sa) * FRAC_1_SQRT_2)
+}
+
+#[inline(always)]
+fn sincos_lat_china_x2(lat: F64x2) -> (F64x2, F64x2) {
+    let angle = lat.sub(F64x2::splat(45.0)).mul(F64x2::splat(DEG_TO_RAD));
+    let (sa, ca) = sincos_poly_x2(angle);
+    let k = F64x2::splat(FRAC_1_SQRT_2);
+    (ca.add(sa).mul(k), ca.sub(sa).mul(k))
+}
+
+#[inline(always)]
+fn delta_in_china(lat: f64, lng: f64) -> (f64, f64) {
+    let x = lng - 105.0;
+    let y = lat - 35.0;
+
+    // Pack [x/12, y/12] and [x/30, y/30] into 2-lane SIMD evaluations.
+    let xy = F64x2::new(x, y);
+    let (s12_v, c12_v) = sincospi_x2(xy.mul(F64x2::splat(1.0 / 12.0)));
+    let (s30_v, _) = sincospi_x2(xy.mul(F64x2::splat(1.0 / 30.0)));
+
+    let s2_v = s12_v.add(s12_v).mul(c12_v);
+    let c2_v = c12_v.add(c12_v).fma(c12_v, F64x2::splat(-1.0));
+    let s4_v = s2_v.add(s2_v).mul(c2_v);
+    let c4_v = c2_v.add(c2_v).fma(c2_v, F64x2::splat(-1.0));
+    let s12_full = s4_v.mul(F64x2::splat(-4.0).fma(s4_v.mul(s4_v), F64x2::splat(3.0)));
+
+    let [sx_12, sy_12] = s12_v.to_array();
+    let [sx_30, sy_30] = s30_v.to_array();
+    let [sx_3, sy_3] = s4_v.to_array();
+    let [sx_1, sy_1] = s12_full.to_array();
+    let [cx_4, _] = c4_v.to_array();
+
+    let cx_1 = cx_4 * (4.0 * cx_4 * cx_4 - 3.0);
+    let sx_2 = 2.0 * sx_1 * cx_1;
+    let sx_6 = sx_2 * (3.0 - 4.0 * sx_2 * sx_2);
+
+    let shared_trig = 20.0 * (sx_6 + sx_2);
+    let mut d_lat = (shared_trig + 20.0 * sy_1 + 40.0 * sy_3 + 160.0 * sy_12 + 320.0 * sy_30)
+        * (2.0 / 3.0);
+    let mut d_lng = (shared_trig + 20.0 * sx_1 + 40.0 * sx_3 + 150.0 * sx_12 + 300.0 * sx_30)
+        * (2.0 / 3.0);
+
+    let xy_prod = x * y;
     let abs_x = x.abs().sqrt();
-    let x_pi = x * PI;
-    let y_pi = y * PI;
+    d_lat += -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * xy_prod + 0.2 * abs_x;
+    d_lng += 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * xy_prod + 0.1 * abs_x;
 
-    let mut d = 20.0 * (6.0 * x_pi).sin() + 20.0 * (2.0 * x_pi).sin();
-    let mut lat = d;
-    let mut lng = d;
-
-    lat += 20.0 * y_pi.sin() + 40.0 * (y_pi / 3.0).sin();
-    lng += 20.0 * x_pi.sin() + 40.0 * (x_pi / 3.0).sin();
-
-    lat += 160.0 * (y_pi / 12.0).sin() + 320.0 * (y_pi / 30.0).sin();
-    lng += 150.0 * (x_pi / 12.0).sin() + 300.0 * (x_pi / 30.0).sin();
-
-    d = 2.0 / 3.0;
-    lat *= d;
-    lng *= d;
-
-    lat += -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * xy + 0.2 * abs_x;
-    lng += 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * xy + 0.1 * abs_x;
-
-    (lat, lng)
-}
-
-#[inline(always)]
-fn delta(lat: f64, lng: f64) -> (f64, f64) {
-    let (mut d_lat, mut d_lng) = transform(lng - 105.0, lat - 35.0);
-    let rad_lat = lat.to_radians();
-    let sin_lat = rad_lat.sin();
-    let magic = 1.0 - EE * sin_lat * sin_lat;
+    let (sin_lat, cos_lat) = sincos_lat_china_scalar(lat);
+    let magic = (-EE).mul_add(sin_lat * sin_lat, 1.0);
     let sqrt_magic = magic.sqrt();
 
-    d_lat = (d_lat * 180.0) / (((EARTH_R * (1.0 - EE)) / (magic * sqrt_magic)) * PI);
-    d_lng = (d_lng * 180.0) / ((EARTH_R / sqrt_magic) * rad_lat.cos() * PI);
-
+    d_lat = d_lat * (magic * sqrt_magic * LAT_SCALE);
+    d_lng = (d_lng * (sqrt_magic * LNG_SCALE)) / cos_lat;
     (d_lat, d_lng)
 }
 
 #[inline(always)]
+fn delta_in_china_x2(lat: F64x2, lng: F64x2) -> (F64x2, F64x2) {
+    let x = lng.sub(F64x2::splat(105.0));
+    let y = lat.sub(F64x2::splat(35.0));
+
+    let (sx_12, cx_12) = sincospi_x2(x.mul(F64x2::splat(1.0 / 12.0)));
+    let (sy_12, cy_12) = sincospi_x2(y.mul(F64x2::splat(1.0 / 12.0)));
+    let (sx_30, _) = sincospi_x2(x.mul(F64x2::splat(1.0 / 30.0)));
+    let (sy_30, _) = sincospi_x2(y.mul(F64x2::splat(1.0 / 30.0)));
+
+    let sx2 = sx_12.add(sx_12).mul(cx_12);
+    let cx2 = cx_12.add(cx_12).fma(cx_12, F64x2::splat(-1.0));
+    let sx_3 = sx2.add(sx2).mul(cx2);
+    let cx4 = cx2.add(cx2).fma(cx2, F64x2::splat(-1.0));
+    let sx_1 = sx_3.mul(F64x2::splat(-4.0).fma(sx_3.mul(sx_3), F64x2::splat(3.0)));
+    let cx_1 = cx4.mul(F64x2::splat(4.0).fma(cx4.mul(cx4), F64x2::splat(-3.0)));
+    let sx_2 = sx_1.add(sx_1).mul(cx_1);
+    let sx_6 = sx_2.mul(F64x2::splat(-4.0).fma(sx_2.mul(sx_2), F64x2::splat(3.0)));
+
+    let sy2 = sy_12.add(sy_12).mul(cy_12);
+    let cy2 = cy_12.add(cy_12).fma(cy_12, F64x2::splat(-1.0));
+    let sy_3 = sy2.add(sy2).mul(cy2);
+    let sy_1 = sy_3.mul(F64x2::splat(-4.0).fma(sy_3.mul(sy_3), F64x2::splat(3.0)));
+
+    let shared_trig = F64x2::splat(20.0).mul(sx_6.add(sx_2));
+    let two_thirds = F64x2::splat(2.0 / 3.0);
+
+    let mut d_lat = F64x2::splat(320.0)
+        .fma(
+            sy_30,
+            F64x2::splat(160.0).fma(
+                sy_12,
+                F64x2::splat(40.0).fma(sy_3, F64x2::splat(20.0).fma(sy_1, shared_trig)),
+            ),
+        )
+        .mul(two_thirds);
+    let mut d_lng = F64x2::splat(300.0)
+        .fma(
+            sx_30,
+            F64x2::splat(150.0).fma(
+                sx_12,
+                F64x2::splat(40.0).fma(sx_3, F64x2::splat(20.0).fma(sx_1, shared_trig)),
+            ),
+        )
+        .mul(two_thirds);
+
+    let xy = x.mul(y);
+    let abs_x = x.abs().sqrt();
+    d_lat = d_lat.add(
+        F64x2::splat(0.2).fma(
+            abs_x,
+            F64x2::splat(0.1).fma(
+                xy,
+                F64x2::splat(0.2).fma(
+                    y.mul(y),
+                    F64x2::splat(3.0).fma(y, F64x2::splat(2.0).fma(x, F64x2::splat(-100.0))),
+                ),
+            ),
+        ),
+    );
+    d_lng = d_lng.add(
+        F64x2::splat(0.1).fma(
+            abs_x,
+            F64x2::splat(0.1).fma(
+                xy,
+                F64x2::splat(0.1).fma(
+                    x.mul(x),
+                    F64x2::splat(2.0).fma(y, x.add(F64x2::splat(300.0))),
+                ),
+            ),
+        ),
+    );
+
+    let (sin_lat, cos_lat) = sincos_lat_china_x2(lat);
+    let magic = F64x2::splat(-EE).fma(sin_lat.mul(sin_lat), F64x2::splat(1.0));
+    let sqrt_magic = magic.sqrt();
+
+    d_lat = d_lat.mul(magic.mul(sqrt_magic).mul(F64x2::splat(LAT_SCALE)));
+    d_lng = d_lng
+        .mul(sqrt_magic.mul(F64x2::splat(LNG_SCALE)))
+        .div(cos_lat);
+    (d_lat, d_lng)
+}
+
+#[inline(always)]
+fn gcj2bd_in_china(lat: f64, lng: f64) -> (f64, f64) {
+    let (s_v, c_v) = sincospi_x2(F64x2::new(lat * X_PI_OVER_PI, lng * X_PI_OVER_PI));
+    let sin_y = s_v.to_array()[0];
+    let cos_x = c_v.to_array()[1];
+
+    let r = (lng * lng + lat * lat).sqrt();
+    let dz = 0.000_02 * sin_y;
+    let dt = 0.000_003 * cos_x;
+    let dt2 = dt * dt;
+    let sin_dt = dt * (-1.0 / 6.0_f64).mul_add(dt2, 1.0);
+    let cos_dt = (-0.5_f64).mul_add(dt2, 1.0);
+    let scale = 1.0 + dz / r;
+    let out_lng = scale * (lng * cos_dt - lat * sin_dt) + 0.0065;
+    let out_lat = scale * (lat * cos_dt + lng * sin_dt) + 0.006;
+    (out_lat, out_lng)
+}
+
+#[inline(always)]
+fn bd2gcj_in_china(lat: f64, lng: f64) -> (f64, f64) {
+    let x = lng - 0.0065;
+    let y = lat - 0.006;
+    let (s_v, c_v) = sincospi_x2(F64x2::new(y * X_PI_OVER_PI, x * X_PI_OVER_PI));
+    let sin_y = s_v.to_array()[0];
+    let cos_x = c_v.to_array()[1];
+
+    let r = (x * x + y * y).sqrt();
+    let dz = -0.000_02 * sin_y;
+    let dt = -0.000_003 * cos_x;
+    let dt2 = dt * dt;
+    let sin_dt = dt * (-1.0 / 6.0_f64).mul_add(dt2, 1.0);
+    let cos_dt = (-0.5_f64).mul_add(dt2, 1.0);
+    let scale = 1.0 + dz / r;
+    let out_lng = scale * (x * cos_dt - y * sin_dt);
+    let out_lat = scale * (y * cos_dt + x * sin_dt);
+    (out_lat, out_lng)
+}
+
+#[inline(always)]
+fn gcj2bd_in_china_x2(lat: F64x2, lng: F64x2) -> (F64x2, F64x2) {
+    let k = F64x2::splat(X_PI_OVER_PI);
+    let (sin_y, _) = sincospi_x2(lat.mul(k));
+    let (_, cos_x) = sincospi_x2(lng.mul(k));
+    let r = lng.fma(lng, lat.mul(lat)).sqrt();
+    let dz = sin_y.mul(F64x2::splat(0.000_02));
+    let dt = cos_x.mul(F64x2::splat(0.000_003));
+    let dt2 = dt.mul(dt);
+    let sin_dt = dt.mul(F64x2::splat(-1.0 / 6.0).fma(dt2, F64x2::splat(1.0)));
+    let cos_dt = F64x2::splat(-0.5).fma(dt2, F64x2::splat(1.0));
+    let scale = F64x2::splat(1.0).add(dz.div(r));
+    let out_lng = scale
+        .mul(lng.mul(cos_dt).sub(lat.mul(sin_dt)))
+        .add(F64x2::splat(0.0065));
+    let out_lat = scale
+        .mul(lat.mul(cos_dt).add(lng.mul(sin_dt)))
+        .add(F64x2::splat(0.006));
+    (out_lat, out_lng)
+}
+
+#[inline(always)]
+fn bd2gcj_in_china_x2(lat: F64x2, lng: F64x2) -> (F64x2, F64x2) {
+    let x = lng.sub(F64x2::splat(0.0065));
+    let y = lat.sub(F64x2::splat(0.006));
+    let k = F64x2::splat(X_PI_OVER_PI);
+    let (sin_y, _) = sincospi_x2(y.mul(k));
+    let (_, cos_x) = sincospi_x2(x.mul(k));
+    let r = x.fma(x, y.mul(y)).sqrt();
+    let dz = sin_y.mul(F64x2::splat(-0.000_02));
+    let dt = cos_x.mul(F64x2::splat(-0.000_003));
+    let dt2 = dt.mul(dt);
+    let sin_dt = dt.mul(F64x2::splat(-1.0 / 6.0).fma(dt2, F64x2::splat(1.0)));
+    let cos_dt = F64x2::splat(-0.5).fma(dt2, F64x2::splat(1.0));
+    let scale = F64x2::splat(1.0).add(dz.div(r));
+    let out_lng = scale.mul(x.mul(cos_dt).sub(y.mul(sin_dt)));
+    let out_lat = scale.mul(y.mul(cos_dt).add(x.mul(sin_dt)));
+    (out_lat, out_lng)
+}
+
+#[inline(always)]
 pub fn wgs2gcj(lat: f64, lng: f64) -> (f64, f64) {
-    if out_of_china(lat, lng) {
+    if !in_china(lat, lng) {
         return (lat, lng);
     }
-    let (d_lat, d_lng) = delta(lat, lng);
+    let (d_lat, d_lng) = delta_in_china(lat, lng);
     (lat + d_lat, lng + d_lng)
 }
 
 #[inline(always)]
 pub fn gcj2wgs(lat: f64, lng: f64) -> (f64, f64) {
-    if out_of_china(lat, lng) {
+    if !in_china(lat, lng) {
         return (lat, lng);
     }
-    let (d_lat, d_lng) = delta(lat, lng);
+    let (d_lat, d_lng) = delta_in_china(lat, lng);
     (lat - d_lat, lng - d_lng)
 }
 
 #[inline(always)]
 pub fn gcj2bd(lat: f64, lng: f64) -> (f64, f64) {
-    if out_of_china(lat, lng) {
+    if !in_china(lat, lng) {
         return (lat, lng);
     }
-
-    let z = lng.hypot(lat) + 0.00002 * (lat * X_PI).sin();
-    let theta = lat.atan2(lng) + 0.000003 * (lng * X_PI).cos();
-    (z * theta.sin() + 0.006, z * theta.cos() + 0.0065)
+    gcj2bd_in_china(lat, lng)
 }
 
 #[inline(always)]
 pub fn bd2gcj(lat: f64, lng: f64) -> (f64, f64) {
-    if out_of_china(lat, lng) {
+    if !in_china(lat, lng) {
         return (lat, lng);
     }
-
-    let x = lng - 0.0065;
-    let y = lat - 0.006;
-    let z = x.hypot(y) - 0.00002 * (y * X_PI).sin();
-    let theta = y.atan2(x) - 0.000003 * (x * X_PI).cos();
-    (z * theta.sin(), z * theta.cos())
+    bd2gcj_in_china(lat, lng)
 }
 
 #[inline(always)]
@@ -126,9 +631,219 @@ pub fn apply(kind: TransformKind, lat: f64, lng: f64) -> (f64, f64) {
     }
 }
 
+/// Transforms two `(lat, lng)` points together using 2-lane SIMD when both lie
+/// inside the China bounding box, falling back to per-point guards at the boundary.
+#[inline(always)]
+pub fn apply_pair(
+    kind: TransformKind,
+    lat0: f64,
+    lng0: f64,
+    lat1: f64,
+    lng1: f64,
+) -> ((f64, f64), (f64, f64)) {
+    if in_china(lat0, lng0) && in_china(lat1, lng1) {
+        let lat = F64x2::new(lat0, lat1);
+        let lng = F64x2::new(lng0, lng1);
+        match kind {
+            TransformKind::Wgs2Gcj => {
+                let (d_lat, d_lng) = delta_in_china_x2(lat, lng);
+                let [ola0, ola1] = lat.add(d_lat).to_array();
+                let [oln0, oln1] = lng.add(d_lng).to_array();
+                return ((ola0, oln0), (ola1, oln1));
+            }
+            TransformKind::Gcj2Wgs => {
+                let (d_lat, d_lng) = delta_in_china_x2(lat, lng);
+                let [ola0, ola1] = lat.sub(d_lat).to_array();
+                let [oln0, oln1] = lng.sub(d_lng).to_array();
+                return ((ola0, oln0), (ola1, oln1));
+            }
+            TransformKind::Gcj2Bd => {
+                let (ola, oln) = gcj2bd_in_china_x2(lat, lng);
+                let [ola0, ola1] = ola.to_array();
+                let [oln0, oln1] = oln.to_array();
+                return ((ola0, oln0), (ola1, oln1));
+            }
+            TransformKind::Bd2Gcj => {
+                let (ola, oln) = bd2gcj_in_china_x2(lat, lng);
+                let [ola0, ola1] = ola.to_array();
+                let [oln0, oln1] = oln.to_array();
+                return ((ola0, oln0), (ola1, oln1));
+            }
+            TransformKind::Wgs2Bd => {
+                let (d_lat, d_lng) = delta_in_china_x2(lat, lng);
+                let gcj_lat = lat.add(d_lat);
+                let gcj_lng = lng.add(d_lng);
+                let [gla0, gla1] = gcj_lat.to_array();
+                let [gln0, gln1] = gcj_lng.to_array();
+                if in_china(gla0, gln0) && in_china(gla1, gln1) {
+                    let (ola, oln) = gcj2bd_in_china_x2(gcj_lat, gcj_lng);
+                    let [ola0, ola1] = ola.to_array();
+                    let [oln0, oln1] = oln.to_array();
+                    return ((ola0, oln0), (ola1, oln1));
+                }
+                return (gcj2bd(gla0, gln0), gcj2bd(gla1, gln1));
+            }
+            TransformKind::Bd2Wgs => {
+                let (gcj_lat, gcj_lng) = bd2gcj_in_china_x2(lat, lng);
+                let [gla0, gla1] = gcj_lat.to_array();
+                let [gln0, gln1] = gcj_lng.to_array();
+                if in_china(gla0, gln0) && in_china(gla1, gln1) {
+                    let (d_lat, d_lng) = delta_in_china_x2(gcj_lat, gcj_lng);
+                    let [ola0, ola1] = gcj_lat.sub(d_lat).to_array();
+                    let [oln0, oln1] = gcj_lng.sub(d_lng).to_array();
+                    return ((ola0, oln0), (ola1, oln1));
+                }
+                return (gcj2wgs(gla0, gln0), gcj2wgs(gla1, gln1));
+            }
+        }
+    }
+    (apply(kind, lat0, lng0), apply(kind, lat1, lng1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ref_delta(lat: f64, lng: f64) -> (f64, f64) {
+        let x = lng - 105.0;
+        let y = lat - 35.0;
+        let xy = x * y;
+        let abs_x = x.abs().sqrt();
+        let x_pi = x * PI;
+        let y_pi = y * PI;
+        let d = 20.0 * (6.0 * x_pi).sin() + 20.0 * (2.0 * x_pi).sin();
+        let mut d_lat = d
+            + 20.0 * y_pi.sin()
+            + 40.0 * (y_pi / 3.0).sin()
+            + 160.0 * (y_pi / 12.0).sin()
+            + 320.0 * (y_pi / 30.0).sin();
+        let mut d_lng = d
+            + 20.0 * x_pi.sin()
+            + 40.0 * (x_pi / 3.0).sin()
+            + 150.0 * (x_pi / 12.0).sin()
+            + 300.0 * (x_pi / 30.0).sin();
+        d_lat *= 2.0 / 3.0;
+        d_lng *= 2.0 / 3.0;
+        d_lat += -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * xy + 0.2 * abs_x;
+        d_lng += 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * xy + 0.1 * abs_x;
+        let rad_lat = lat.to_radians();
+        let sin_lat = rad_lat.sin();
+        let magic = 1.0 - EE * sin_lat * sin_lat;
+        let sqrt_magic = magic.sqrt();
+        d_lat = (d_lat * 180.0) / (((EARTH_R * (1.0 - EE)) / (magic * sqrt_magic)) * PI);
+        d_lng = (d_lng * 180.0) / ((EARTH_R / sqrt_magic) * rad_lat.cos() * PI);
+        (d_lat, d_lng)
+    }
+
+    fn ref_apply(kind: TransformKind, lat: f64, lng: f64) -> (f64, f64) {
+        const X_PI: f64 = PI * 3000.0 / 180.0;
+        let w2g = |la: f64, ln: f64| {
+            if !in_china(la, ln) {
+                return (la, ln);
+            }
+            let (dl, dn) = ref_delta(la, ln);
+            (la + dl, ln + dn)
+        };
+        let g2w = |la: f64, ln: f64| {
+            if !in_china(la, ln) {
+                return (la, ln);
+            }
+            let (dl, dn) = ref_delta(la, ln);
+            (la - dl, ln - dn)
+        };
+        let g2b = |la: f64, ln: f64| {
+            if !in_china(la, ln) {
+                return (la, ln);
+            }
+            let z = ln.hypot(la) + 0.00002 * (la * X_PI).sin();
+            let theta = la.atan2(ln) + 0.000003 * (ln * X_PI).cos();
+            (z * theta.sin() + 0.006, z * theta.cos() + 0.0065)
+        };
+        let b2g = |la: f64, ln: f64| {
+            if !in_china(la, ln) {
+                return (la, ln);
+            }
+            let x = ln - 0.0065;
+            let y = la - 0.006;
+            let z = x.hypot(y) - 0.00002 * (y * X_PI).sin();
+            let theta = y.atan2(x) - 0.000003 * (x * X_PI).cos();
+            (z * theta.sin(), z * theta.cos())
+        };
+        match kind {
+            TransformKind::Wgs2Gcj => w2g(lat, lng),
+            TransformKind::Gcj2Wgs => g2w(lat, lng),
+            TransformKind::Gcj2Bd => g2b(lat, lng),
+            TransformKind::Bd2Gcj => b2g(lat, lng),
+            TransformKind::Wgs2Bd => {
+                let (la, ln) = w2g(lat, lng);
+                g2b(la, ln)
+            }
+            TransformKind::Bd2Wgs => {
+                let (la, ln) = b2g(lat, lng);
+                g2w(la, ln)
+            }
+        }
+    }
+
+    #[test]
+    fn fast_and_batch_match_libm_reference_across_china() {
+        let kinds = [
+            TransformKind::Wgs2Gcj,
+            TransformKind::Gcj2Wgs,
+            TransformKind::Gcj2Bd,
+            TransformKind::Bd2Gcj,
+            TransformKind::Wgs2Bd,
+            TransformKind::Bd2Wgs,
+        ];
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next_f64 = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+        };
+
+        let mut pts = vec![
+            (0.8293, 72.004),
+            (55.8271, 137.8347),
+            (0.8293, 137.8347),
+            (55.8271, 72.004),
+            (0.8292, 72.004),
+            (55.8272, 137.8347),
+            (35.0, 105.0),
+            (30.0, 120.0),
+            (39.9042, 116.4074),
+            (22.5431, 114.0579),
+            (45.0, 126.5),
+            (18.25, 109.5),
+            (0.82935, 72.0045),
+            (55.82705, 137.83465),
+        ];
+        for _ in 0..4000 {
+            let lat = 0.8293 + next_f64() * (55.8271 - 0.8293);
+            let lng = 72.004 + next_f64() * (137.8347 - 72.004);
+            pts.push((lat, lng));
+        }
+
+        for kind in kinds {
+            for pair in pts.chunks_exact(2) {
+                let (la0, ln0) = pair[0];
+                let (la1, ln1) = pair[1];
+                let (rla0, rln0) = ref_apply(kind, la0, ln0);
+                let (rla1, rln1) = ref_apply(kind, la1, ln1);
+                let (sla0, sln0) = apply(kind, la0, ln0);
+                let (sla1, sln1) = apply(kind, la1, ln1);
+                let ((bla0, bln0), (bla1, bln1)) = apply_pair(kind, la0, ln0, la1, ln1);
+
+                assert!((sla0 - rla0).abs() < 1e-12, "{kind:?} scalar lat err");
+                assert!((sln0 - rln0).abs() < 1e-12, "{kind:?} scalar lng err");
+                assert!((sla1 - rla1).abs() < 1e-12, "{kind:?} scalar lat1 err");
+                assert!((sln1 - rln1).abs() < 1e-12, "{kind:?} scalar lng1 err");
+                assert!((bla0 - rla0).abs() < 1e-12, "{kind:?} batch lat0 err");
+                assert!((bln0 - rln0).abs() < 1e-12, "{kind:?} batch lng0 err");
+                assert!((bla1 - rla1).abs() < 1e-12, "{kind:?} batch lat1 err");
+                assert!((bln1 - rln1).abs() < 1e-12, "{kind:?} batch lng1 err");
+            }
+        }
+    }
 
     fn assert_nearly(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-6, "{a} != {b}");
