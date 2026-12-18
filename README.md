@@ -147,21 +147,21 @@ values are returned. Numeric inputs are computed as finite f64 values.
 Local ARM64, PostGIS 3.7.0, JIT/parallel query off;
 median of five runs after one warm-up. Coordinate tests use 200,000 points.
 PG18.7 results were recorded on 2026-11-13 (pgrx 0.20.0); PG19.0 results on
-2026-11-24 (pgrx 0.20.1).
+2026-12-18 (pgrx 0.20.1, pure-Rust GSERIALIZED + SIMD + SMAWK).
 
 | PostgreSQL | Conversion | Native | Regex SQL |
 | --- | --- | ---: | ---: |
 | 18.7 | 4326 -> GCJ02 | 120.61 ms | 5546.00 ms |
 | 18.7 | 4326 -> BD09 -> 3857 | 320.75 ms | 15343.10 ms |
-| 19.0 | 4326 -> GCJ02 | 77.55 ms | 5502.51 ms |
-| 19.0 | 4326 -> BD09 -> 3857 | 244.36 ms | 15142.71 ms |
+| 19.0 | 4326 -> GCJ02 | 23.76 ms | 4659.66 ms |
+| 19.0 | 4326 -> BD09 -> 3857 | 99.19 ms | 12883.70 ms |
 
 Jenks: 100,000 rows, 1,000 distinct values, 7 classes, work_mem=8MB:
 
 | PostgreSQL | Rust array | Rust aggregate | CartoDB SQL |
 | --- | ---: | ---: | ---: |
 | 18.7 | 10.49 ms | 9.11 ms | 84.07 ms |
-| 19.0 | 9.52 ms | 8.03 ms | 88.87 ms |
+| 19.0 | 5.98 ms | 5.57 ms | 76.89 ms |
 
 The [pgrx 0.20.1 report](doc/benchmarks/2026-11-24-pgrx-0.20.1.md),
 [PG19 GA report](doc/benchmarks/2026-11-22-pg19-ga.md), and
@@ -183,7 +183,7 @@ See the [specification and audit decisions](doc/spec.md) and
 [pgrx 0.20.1 benchmark report](doc/benchmarks/2026-11-24-pgrx-0.20.1.md).
 
 Use Rust **1.99.1**, cargo-pgrx **0.20.1**, matching Clang/libclang/LLVM majors,
-PostgreSQL server headers, PostGIS, and ICU/GEOS/librttopo development libraries.
+PostgreSQL server headers, PostGIS, and ICU development libraries.
 See the [benchmark Dockerfile](docker/Dockerfile.benchmark-trixie) for Debian dependencies.
 
 ```bash
@@ -202,7 +202,7 @@ need permission to install extension files; root/container runs should add
 
 The CI matrix builds, tests and benchmarks **PG15-19 on amd64 and arm64**.
 The benchmark and release Docker builders default to `postgres:19.0-trixie`.
-Release builds use portable CPU targets, `opt-level=3`, fat LTO and C `-O3`.
+Release builds use portable CPU targets, `opt-level=3`, fat LTO, and stripped `xz` packages.
 
 ```bash
 scripts/release_debian_trixie.sh  # Docker: PG15-19 DEBs in dist/
@@ -213,8 +213,8 @@ The tag-triggered release workflow also produces RPMs.
 ## Acknowledgments and License
 
 - [googollee/eviltransform](https://github.com/googollee/eviltransform): coordinate formulas.
-- [PostGIS](https://postgis.net/) and [librttopo](https://git.osgeo.org/gitea/rttopo/librttopo): geometry processing.
-- [pgrx](https://github.com/pgcentralfoundation/pgrx) and [natural-breaks](https://github.com/uratne/natural-breaks): Rust extension framework and Jenks implementation.
+- [PostGIS](https://postgis.net/): geometry storage and `ST_Transform` delegation.
+- [pgrx](https://github.com/pgcentralfoundation/pgrx): Rust PostgreSQL extension framework.
 - [CartoDB CDB_JenksBins](https://github.com/CartoDB/cartodb-postgresql/blob/master/scripts-available/CDB_JenksBins.sql): benchmark-only SQL baseline, copyright 2014 Vizzuality, BSD 3-Clause.
 
 ### Citation
@@ -239,5 +239,5 @@ If you use the regex-based SQL approach, cite:
 
 ### License
 
-Project source is [MIT licensed](LICENSE). librttopo is GPL-2.0-or-later;
+Project source is [MIT licensed](LICENSE);
 third-party components retain their own licenses.

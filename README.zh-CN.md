@@ -140,21 +140,21 @@ SELECT ST_JenksBins(value::double precision, 7, true) FROM measurements;
 
 以下为 ARM64 本地结果：PostGIS 3.7.0，关闭 JIT 和并行查询，
 预热一次后取五次运行的中位数。坐标测试使用 200,000 个点。
-PG18.7 结果记录于 2026-11-13（pgrx 0.20.0），PG19.0 结果记录于 2026-11-24（pgrx 0.20.1）。
+PG18.7 结果记录于 2026-11-13（pgrx 0.20.0），PG19.0 结果记录于 2026-12-18（pgrx 0.20.1，纯 Rust GSERIALIZED + SIMD + SMAWK）。
 
 | PostgreSQL | 转换路径 | 原生实现 | Regex SQL |
 | --- | --- | ---: | ---: |
 | 18.7 | 4326 -> GCJ02 | 120.61 ms | 5546.00 ms |
 | 18.7 | 4326 -> BD09 -> 3857 | 320.75 ms | 15343.10 ms |
-| 19.0 | 4326 -> GCJ02 | 77.55 ms | 5502.51 ms |
-| 19.0 | 4326 -> BD09 -> 3857 | 244.36 ms | 15142.71 ms |
+| 19.0 | 4326 -> GCJ02 | 23.76 ms | 4659.66 ms |
+| 19.0 | 4326 -> BD09 -> 3857 | 99.19 ms | 12883.70 ms |
 
 Jenks 测试使用 100,000 行、1,000 个不同值、7 类，`work_mem=8MB`：
 
 | PostgreSQL | Rust 数组 | Rust 聚合 | CartoDB SQL |
 | --- | ---: | ---: | ---: |
 | 18.7 | 10.49 ms | 9.11 ms | 84.07 ms |
-| 19.0 | 9.52 ms | 8.03 ms | 88.87 ms |
+| 19.0 | 5.98 ms | 5.57 ms | 76.89 ms |
 
 [pgrx 0.20.1 基准报告](doc/benchmarks/2026-11-24-pgrx-0.20.1.md)、
 [PG19 正式版报告](doc/benchmarks/2026-11-22-pg19-ga.md)和
@@ -175,7 +175,7 @@ PGDATABASE=bench ROWS=100000 DISTINCT_VALUES=1000 BREAKS=7 WORK_MEM=8MB \
 [pgrx 0.20.1 基准报告](doc/benchmarks/2026-11-24-pgrx-0.20.1.md)。
 
 工具链：Rust **1.99.1**、cargo-pgrx **0.20.1**、主版本一致的 Clang/libclang/LLVM，
-以及 PostgreSQL 服务器头文件、PostGIS、ICU、GEOS 和 librttopo 开发库。
+以及 PostgreSQL 服务器头文件、PostGIS 和 ICU 开发库。
 Debian 构建环境见[基准镜像 Dockerfile](docker/Dockerfile.benchmark-trixie)。
 
 ```bash
@@ -194,7 +194,7 @@ cargo pgrx test pg19 --release --no-default-features --features pg_test
 
 CI 矩阵覆盖 **PG15-19、amd64 和 arm64** 的构建、测试和基准。
 基准和发布构建镜像默认使用 `postgres:19.0-trixie`。
-Release 构建保留可移植 CPU 目标，使用 `opt-level=3`、fat LTO 和 C `-O3`。
+Release 构建保留可移植 CPU 目标，使用 `opt-level=3`、fat LTO 与精简 `xz` 打包。
 
 ```bash
 scripts/release_debian_trixie.sh  # Docker 构建 PG15-19 DEB，输出至 dist/
@@ -205,8 +205,8 @@ scripts/release_debian_trixie.sh  # Docker 构建 PG15-19 DEB，输出至 dist/
 ## 致谢与许可证
 
 - [googollee/eviltransform](https://github.com/googollee/eviltransform)：坐标转换公式。
-- [PostGIS](https://postgis.net/) 和 [librttopo](https://git.osgeo.org/gitea/rttopo/librttopo)：几何处理。
-- [pgrx](https://github.com/pgcentralfoundation/pgrx) 和 [natural-breaks](https://github.com/uratne/natural-breaks)：Rust 扩展框架和 Jenks 实现。
+- [PostGIS](https://postgis.net/)：几何存储与 `ST_Transform` 委托。
+- [pgrx](https://github.com/pgcentralfoundation/pgrx)：Rust PostgreSQL 扩展框架。
 - [CartoDB CDB_JenksBins](https://github.com/CartoDB/cartodb-postgresql/blob/master/scripts-available/CDB_JenksBins.sql)：仅用于基准的 SQL 实现，版权归 2014 Vizzuality，采用 BSD 3-Clause。
 
 ### 引用
@@ -231,5 +231,5 @@ Regex SQL 方案参考专利：
 
 ### 许可证
 
-项目源码采用 [MIT 许可证](LICENSE)。librttopo 采用 GPL-2.0-or-later，
+项目源码采用 [MIT 许可证](LICENSE)，
 第三方组件保留各自的许可证。

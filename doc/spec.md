@@ -2,7 +2,7 @@
 
 ## 1. Purpose & Runtime Matrix
 
-`pg_eviltransform` is a PostgreSQL and PostGIS extension built with Rust (`pgrx =0.20.1`, Rust `1.99.1`) and C (`librttopo` compiled with `-O3`). It provides:
+`pg_eviltransform` is a pure-Rust PostgreSQL and PostGIS extension built with `pgrx =0.20.1` and Rust `1.99.1` (no `librttopo`, `GEOS`, or C build dependencies). It provides:
 
 1. **`ST_EvilTransform`**: In-database coordinate transformations between `WGS84` (`4326`), `CGCS2000` (`4490`), `GCJ-02` (`990001`), `BD-09` (`990002`), and any SRID or PROJ string supported by PostGIS `ST_Transform`.
 2. **`ST_JenksBins`**: Exact Fisher-Jenks natural breaks classification (following PostGIS PR #6217 / `ST_JenksBins` semantics) as both array functions and streaming aggregates.
@@ -21,8 +21,8 @@
 | System | Canonical SRID | Text Aliases (case-insensitive, trimmed) | Handling |
 | :--- | :--- | :--- | :--- |
 | **WGS 84** | `4326` | Handled by PostGIS (`EPSG:4326`, PROJ strings) | Standard PostGIS geographic CRS; intermediate pivot for cross-CRS transforms |
-| **GCJ-02** | `990001` | `990001`, `EPSG:990001`, `GCJ02`, `GCJ-02` | Custom in-place `librttopo` point transform |
-| **BD-09** | `990002` | `990002`, `EPSG:990002`, `BD09`, `BD-09` | Custom in-place `librttopo` point transform |
+| **GCJ-02** | `990001` | `990001`, `EPSG:990001`, `GCJ02`, `GCJ-02` | Pure-Rust in-place `GSERIALIZED` transform |
+| **BD-09** | `990002` | `990002`, `EPSG:990002`, `BD09`, `BD-09` | Pure-Rust in-place `GSERIALIZED` transform |
 | **CGCS2000** | `4490` | `4490`, `EPSG:4490`, `CGCS2000`, `CGCS-2000` | Custom text alias resolved to SRID `4490`, delegated to PostGIS `ST_Transform` |
 
 ---
@@ -34,9 +34,9 @@
 All overloads are `IMMUTABLE`, `STRICT`, and `PARALLEL SAFE`:
 
 1. `st_eviltransform(geom anyelement, dst_srid integer) -> anyelement`
-   - Rust/C fast path.
+   - Pure-Rust fast path using `Internal` datum ABI and cached call-site type validation.
    - Accepts PostGIS `geometry` and domains over `geometry`, preserving the caller's type (or domain type) on return.
-   - Validates that `geom.oid()` or `getBaseType(geom.oid())` equals the PostGIS `geometry` type OID before detoasting; raises `ERROR: ST_EvilTransform requires a PostGIS geometry` otherwise.
+   - Validates that `get_fn_expr_argtype(flinfo, 0)` or its `getBaseType` equals the PostGIS `geometry` type OID before dereferencing `geom` (cached per `flinfo->fn_expr` and reset on catalog invalidation); raises `ERROR: ST_EvilTransform requires a PostGIS geometry` otherwise, including for zero-valued scalars.
 2. `st_eviltransform(geom geometry, to_proj text) -> geometry`
    - Rust routing resolves custom aliases or delegates to the schema-resolved PostGIS function OID.
 3. `st_eviltransform(geom geometry, from_proj text, to_srid integer) -> geometry`
@@ -62,12 +62,12 @@ Given input geometry with `src_srid = ST_SRID(geom)` and target `dst_srid`:
 | :--- | :--- | :--- | :--- |
 | `s` | `s` (`src_srid == dst_srid`) | Identity fast return (no copy/reprojection) | `s` |
 | `∉ {990001, 990002}` | `∉ {990001, 990002}` | Direct delegation to PostGIS `ST_Transform(geom, dst_srid)` | `dst_srid` |
-| `4326` | `990001` | `librttopo` `MODE_WGS2GCJ` (`1`) | `990001` |
-| `990001` | `4326` | `librttopo` `MODE_GCJ2WGS` (`2`) | `4326` |
-| `4326` | `990002` | `librttopo` `MODE_WGS2BD` (`3`) | `990002` |
-| `990002` | `4326` | `librttopo` `MODE_BD2WGS` (`4`) | `4326` |
-| `990001` | `990002` | `librttopo` `MODE_GCJ2BD` (`5`) | `990002` |
-| `990002` | `990001` | `librttopo` `MODE_BD2GCJ` (`6`) | `990001` |
+| `4326` | `990001` | Pure-Rust `Wgs2Gcj` (`GSERIALIZED`) | `990001` |
+| `990001` | `4326` | Pure-Rust `Gcj2Wgs` (`GSERIALIZED`) | `4326` |
+| `4326` | `990002` | Pure-Rust `Wgs2Bd` (`GSERIALIZED`) | `990002` |
+| `990002` | `4326` | Pure-Rust `Bd2Wgs` (`GSERIALIZED`) | `4326` |
+| `990001` | `990002` | Pure-Rust `Gcj2Bd` (`GSERIALIZED`) | `990002` |
+| `990002` | `990001` | Pure-Rust `Bd2Gcj` (`GSERIALIZED`) | `990001` |
 | `4326` | `other` | PostGIS `ST_Transform(geom, dst_srid)` | `dst_srid` |
 | `990001` | `other` | `MODE_GCJ2WGS` $\rightarrow$ `4326`, then `ST_Transform(wgs, dst_srid)` | `dst_srid` |
 | `990002` | `other` | `MODE_BD2WGS` $\rightarrow$ `4326`, then `ST_Transform(wgs, dst_srid)` | `dst_srid` |
@@ -77,7 +77,7 @@ Given input geometry with `src_srid = ST_SRID(geom)` and target `dst_srid`:
 
 ### 3.3 Geometry & Mathematical Semantics
 
-- **Dimensionality & Flags**: Transforms X/Y while keeping Z/M unchanged. Non-bbox Cartesian `POINT` geometries (including 2D/Z/M/ZM/EMPTY, matched by strict flag allowlist `Z | M | VER_0`) mutate their owned detoast buffer in place without `librttopo` deserialization or `malloc`/`free`. Boxed, geodetic, or non-point geometries use `librttopo`, drop stale cached bounding boxes and recompute them with `rtgeom_drop_bbox` / `rtgeom_add_bbox` before serialization, preserving the `GSERIALIZED` geodetic flag. PostGIS v2 `G2FLAG_EXTENDED` (`0x80`) headers return an explicit error rather than being misparsed by `librttopo`. Empty geometries retain their shape with the target SRID.
+- **Dimensionality & Flags**: Transforms X/Y while keeping Z/M unchanged. Pure-Rust `src/gserialized.rs` handles all 16 PostGIS `GSERIALIZED` v1/v2 geometry types (`POINT` through `NURBSCURVE`), PostGIS v2 `G2FLAG_EXTENDED` (`0x10`, e.g., `ST_MakeSolid`), 1-byte short and 4-byte uncompressed PostgreSQL varlenas, and inline outward-rounded `f32` Cartesian bounding-box updates (including circular arc extrema). Non-bbox Cartesian `POINT`s write directly into a single `palloc_extended(..., MCXT_ALLOC_NO_OOM)` buffer (or mutate owned 4-byte buffers in place) without `pg_detoast_datum`. Geodetic or `NURBSCURVE` geometries with cached bboxes refresh their box via schema-resolved `postgis_dropbbox` + `postgis_addbbox`. Empty geometries retain their shape with the target SRID.
 - **China Bounding Box Check (`out_of_china`)**:
   - `!(lng >= 72.004 && lng <= 137.8347 && lat >= 0.8293 && lat <= 55.8271)` (treats `NaN` ordinates as outside China so a `NaN` in one axis does not corrupt a finite partner coordinate)
   - Outside this bounding box, all four elementary native Rust/C steps (`WGS84 <-> GCJ-02` and `GCJ-02 <-> BD-09`) leave `(lng, lat)` unchanged. Chained steps each apply their own guard; output SRID still changes.
@@ -120,8 +120,8 @@ Given input geometry with `src_srid = ST_SRID(geom)` and target `dst_srid`:
   - If $m > k$, partitions the sorted distinct values into $k$ contiguous non-empty classes minimizing total within-class sum of squared deviations (SSD):
     - When `invert = false` (default): returns the **maximum** value of each class (length $k$, ending with the global maximum).
     - When `invert = true`: returns the **minimum** value of each class (length $k$, starting with the global minimum).
-  - Distinct sorted values are shifted and scaled into `[0, 1]` (or half-scaled when `max - min` overflows `f64`) before prefix-sum variance computation so shifted or extreme-magnitude inputs do not suffer catastrophic cancellation, overflow, or underflow.
-  - Divide-and-conquer Monge dynamic programming ($O(k \cdot m \log m)$ time, `u32` split matrix) handles both weighted and unweighted inputs up to 64M split-table entries; larger unweighted inputs fall back to low-memory `natural_breaks::classify_indices`.
+  - Exact power-of-two exponent scaling combined with a Chan/Welford fallback variance oracle (lazy segment tree plus direct small-range accumulation whenever prefix-sum subtraction nears cancellation tolerance) prevents catastrophic cancellation, overflow, and underflow even when extreme outliers coexist with tightly clustered groups.
+  - Special-case $O(m)$ `k = 2`, $O(k \cdot m)$ SMAWK Monge dynamic programming (`u32` split matrix) up to 64M split-table entries, and an in-crate $O(m)$-space Hirschberg recursive split reconstruction fallback for larger weighted and unweighted inputs (removing the external `natural-breaks` dependency).
 
 ---
 
@@ -138,11 +138,12 @@ the source and the v0.0.9 changes. Released migration files are unchanged.
 | 5.4: explicit source CRS overrides input SRID | Intended PostGIS-compatible behavior, now documented and tested even for conflicting input SRIDs. |
 | 5.5: differing coordinate mathematics | Native Earth radius 6378137.0 and regex SQL radius 6378245.0 are intentional historical differences. Native elementary steps already all have China guards. No formulas or boundaries changed. |
 | 5.5: regex does not accept signs, integers or exponents | Stale: the existing token regex already accepts these. A separate real defect was found and fixed: preserve Z/M in both POINT and multi-point WKT rewriting. |
-| Additional: borrowed input mutation | Fixed. librttopo's writable iterator aliases serialized coordinate storage. Custom transforms now obtain an owned writable copy when detoasting returned a borrowed datum; repeated use of an in-memory geometry must not compound offsets. |
-| Additional: stale cached geometry bounds | Fixed. On published 0.0.8, a transformed boxed LINESTRING can fail both geometry && its_own_endpoint and the ND &&& equivalent. Envelope/Box2D checks alone missed this because they can recompute bounds. Refresh deserialized boxes before serialization; regression checks exercise the actual cached-box predicates. |
+| Additional: borrowed input mutation | Fixed. Custom transforms never mutate borrowed datums; borrowed inputs allocate a fresh 4-byte-header output buffer while owned 4-byte intermediates mutate in place. |
+| Additional: stale cached geometry bounds | Fixed. Pure-Rust `gserialized::transform_gserialized_in_place` updates cached Cartesian 2D float bounds (outward-rounded via `next_down`/`next_up`, including circular arc extrema) while keeping invariant Z/M bounds intact, and refreshes geodetic/NURBS boxes via `postgis_dropbbox`/`postgis_addbbox`. |
 | Additional: parallel-worker XID error during PostGIS lookup | Fixed. `pgrx 0.20`'s `Spi::get_one` executes in read-write mode and failed inside parallel workers (`cannot assign transaction IDs during a parallel operation`). PostGIS schema resolution now reads `pg_extension` directly via read-only `table_open`/`systable_beginscan` with `AccessShareLock`, uniform across PG15-19. |
-| Additional: Jenks cancellation / overflow / underflow | Fixed. `ValueScaler` shifts and scales values into `[0, 1]` (with half-scaling when `max - min` overflows `f64`) before prefix-sum variance computation on both DP and low-memory paths. |
-| Additional: PostGIS v2 `G2FLAG_EXTENDED` (`0x80`) misparse | Fixed. `pgct_transform_gserialized` rejects extended-header geometries cleanly (`rc = 7`) instead of passing them to v1-only `librttopo`. |
+| Additional: Jenks cancellation / overflow / underflow & outlier splits | Fixed. Exact power-of-two scaling plus Chan/Welford fallback variance oracle handles shifted, extreme-magnitude, and outlier-dominated inputs, and Hirschberg recursion provides $O(m)$-space fallback for both weighted and unweighted large inputs. |
+| Additional: PostGIS v2 `G2FLAG_EXTENDED` (`0x10`) & `NURBSCURVE` (`16`) crashes | Fixed. Baseline C bridge checked `0x80` instead of `0x10` and crashed PG19 on `ST_MakeSolid` and PostGIS 3.7 `NURBSCURVE`, and carried an undeclared runtime link to `librttopo.so.1`. Pure-Rust `src/gserialized.rs` supports all 16 PostGIS types and `G2FLAG_EXTENDED = 0x10` with zero `librttopo`/`libgeos` dependency. |
+| Additional: EWKB type codes, ISO Z/M/ZM, NURBS, recursion cap | Fixed. `src/ewkb.rs` rejects abstract OGC types `13`/`14`, supports PostGIS types `15`–`17` and `21` (`NURBSCURVE`), supports ISO SQL/MM Z/M/ZM offsets (`+1000/+2000/+3000`), and enforces a recursion depth cap (`128`). |
 | Additional: `NaN` ordinate check in `out_of_china` | Fixed. Negated inclusive bounds keep `NaN` ordinates outside the China box so a `NaN` in one ordinate cannot corrupt a finite partner ordinate. |
 | Additional: Jenks aggregate NULL `breaks`/`invert` panic | Fixed. Aggregate `Args` accept `Option<i32>` / `Option<bool>` and raise clean PostgreSQL errors on SQL `NULL`. |
 
@@ -166,19 +167,20 @@ not repair old serialized bounding boxes or index entries.
 
 | Original opportunity | Decision |
 | --- | --- |
-| 6.1: repeated detoasting | Implemented: both integer and text routing detoast at most once, freeing only owned copies. Text overloads forward incoming `fcinfo->args` `text` datums directly to PostGIS without per-row allocations, and alias matching uses zero-alloc ASCII case-insensitive checks. |
-| 6.2: PostgreSQL allocators / direct GSERIALIZED mutation | Implemented for non-bbox Cartesian `POINT` (strict `Z \| M \| VER_0` allowlist mutating an owned detoast buffer in place with zero `librttopo`/`malloc` calls). All boxed, geodetic, and non-point geometries retain `librttopo` deserialization, `malloc` ownership with Rust RAII guard, and cached-box refresh. |
-| 6.2: generic point iterator overhead | Implemented across Cartesian `POINT`, `LINESTRING`, `TRIANGLE`, `CIRCSTRING`, `POLYGON`, `CURVEPOLY`, and Cartesian collections (`MULTI*`, `GEOMETRYCOLLECTION`, `COMPOUND`, `POLYHEDRALSURFACE`, `TIN`) using alignment-safe `memcpy` `RTPOINTARRAY` traversal after pre-mutation depth/type verification. Geodetic storage and deeply nested or unrecognized types retain `rtpointiterator_create_rw`. |
+| 6.1: repeated detoasting & FFI boundary overhead | Implemented: uncompressed 1-byte and 4-byte PostgreSQL varlenas (`geometry` and `text`) are inspected inline without calling `pg_detoast_datum`; `ST_EvilTransform` and `float8` `ST_JenksBins` aggregates use direct PostgreSQL V1 C wrappers with panic-free fast paths (cached per-`fn_expr` arg0 validation and `try_fast_point_transform` / `push_no_grow`) and `#[cold]` guarded fallbacks; allocations use non-longjmp `palloc_extended(..., MCXT_ALLOC_NO_OOM)` / `pfree`; and `from_proj` custom aliases route directly without `ST_SetSRID` Fmgr calls. |
+| 6.2: PostgreSQL allocators / direct GSERIALIZED mutation | Implemented across all 16 PostGIS `GSERIALIZED` v1/v2 geometry types in pure Rust (`src/gserialized.rs`), eliminating `librttopo` deserialization, `malloc`/`free`, and C bridge overhead. |
+| 6.2: generic point iterator overhead | Replaced with contiguous coordinate-block loops using 2-wide SIMD (`apply_pair` via `aarch64` NEON / `x86_64` SSE2) and inline bounding-box tracking. |
 | 6.3: cache initialized FmgrInfo | Implemented via per-call-site `CallSiteCache` in `fcinfo->flinfo->fn_extra` (allocated in `fn_mcxt`, keyed on `(MyDatabaseId, CATALOG_GENERATION)`, zeroed on syscache invalidation) and a compile-time `offset_of!`-verified stack `LocalFcinfo3`. Eliminates per-row `fmgr_info`/`palloc0`/`pfree` and lets PostGIS retain `PROJSRSCache` across rows. |
-| 6.4: two-stage intermediate geometries | Implemented: `OwnedDatum` / `DetoastedGeometry` release owned intermediate varlenas after the final stage, with input/output alias checks. |
-| 6.5: hypot, sincos and constant rearrangements | Deferred: no demonstrated end-to-end gain warrants changing rounding or portable libm behavior. Constant expressions are compiler-foldable; claimed 3-5x speedups are unverified. |
-| 6.6: eager array Vec | Implemented: scalar arrays (`f64`, `f32`, `i64`, `i32`, `i16`) use zero-copy `Array::as_slice()` when null-free and fall back to pgrx `Array` iterators when nulls are present; `numeric[]` streams through pgrx iterators without a full intermediate `Vec<Option<T>>`. |
+| 6.4: two-stage intermediate geometries | Implemented: `OwnedDatum` / `ReadyGeometry` mutate owned 4-byte intermediates in place and release owned varlenas via `pfree`, with input/output alias checks; custom-to-WGS84-to-PostGIS point chaining stages intermediate WGS84 points in an 8-byte-aligned stack buffer (`StackPointBuffer`) to avoid heap `palloc`/`pfree`. |
+| 6.5: fast trig, multiple-angle identities & SIMD | Implemented in `src/coord.rs`: full-precision range-reduced `sincospi_x2` polynomials, multiple-angle identities, 45°-centered `sincos_lat_china`, small-angle polar rotation for `gcj2bd`/`bd2gcj` (avoiding `atan2` and outer `sin`/`cos`), and portable `F64x2` SIMD (`aarch64` NEON / `x86_64` SSE2) verified to `< 1e-13` degrees against `libm`. |
+| 6.6: eager array Vec & aggregate context switching | Implemented: non-generic `JenksCollector` with zero-copy `f64` slice fast path (`breaks_from_f64_slice`), direct LSD radix sort for `<= 65,536` elements, open-addressing `JenksCounts` with panic-free `push_no_grow` for streaming `float8` aggregates, and `Aggregate::in_memory_context` fast path skipping per-row `AggCheckCallContext` once state is allocated. |
 | 6.6: numeric string round-trip | Already optimized in v0.0.8: `f64::try_from(AnyNumeric)` calls `numeric_float8` in `pgrx 0.20.x`. |
-| 6.6: Jenks DP allocations | Implemented: contiguous `Prefix` array, flat `u32` split matrix, direct edge indexing, O(1) `k = 1`, and avoiding low-memory `natural-breaks` unless unique split entries exceed 64M. |
-| 6.6: alternate hashing / sorting | Implemented with an in-crate per-instance randomly seeded SplitMix64 `u64` hasher (`SeededU64BuildHasher`) requiring no external crate while preserving duplicate-heavy streaming semantics and collision resistance. |
+| 6.6: Jenks DP allocations | Implemented: interleaved `Prefix` array (`{weight, sum, sum_sq}`), lazy `ChanSegTree` fallback, flat `u32` split matrix, $O(1)$ `k = 1`, $O(m)$ `k = 2`, $O(k \cdot m)$ SMAWK DP with $O(m)$ final row, and in-crate $O(m)$-space Hirschberg fallback beyond 64M entries. |
+| 6.6: alternate hashing / sorting | Implemented with an in-crate open-addressing `JenksCounts` (randomly seeded SplitMix64, `-0.0` empty sentinel) and 8-bit LSD radix sort. |
+| 6.7: package size reduction | Implemented: removed `librttopo`/`libgeos`/`cc`/`natural-breaks`; release packaging rebuilds runtime `.so` with `pgrx/no-schema-generation` and `-Wl,--gc-sections`, strips unneeded symbols (`strip --strip-unneeded`), and compresses DEBs/RPMs with `xz` (`-z9`). |
 | 6.6: parallel aggregation | Deferred as a separate feature. Requires combine/serialization contracts, cross-worker argument validation and error/lifecycle tests, not merely PARALLEL SAFE. Existing aggregate signatures are unchanged. |
 
-Builds retain generic CPU targets, Rust opt-level=3/fat LTO and C -O3. No
+Builds retain generic CPU targets, Rust `opt-level=3`, fat LTO, and `panic = "unwind"`. No
 native-CPU, fast-math, unsafe-postgres or installation-privilege changes are made.
 
 ## 7. Regression Coverage
