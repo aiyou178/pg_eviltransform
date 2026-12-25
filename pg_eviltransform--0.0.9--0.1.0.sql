@@ -1,0 +1,2 @@
+-- No SQL object changes are required for 0.1.0; improvements and fixes are in the shared library.
+-- This migration lets existing 0.0.9 installations update extension metadata.

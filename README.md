@@ -67,17 +67,20 @@ on the extension/PostGIS schemas and `EXECUTE` on the installed API.
 
 ### Upgrade from earlier versions
 
-Upgrade PostgreSQL to a supported minor version and install the matching 0.0.9
+Upgrade PostgreSQL to a supported minor version and install the matching 0.1.0
 package. Reconnect to the database, then run:
 
 ```sql
-ALTER EXTENSION pg_eviltransform UPDATE TO '0.0.9';
+ALTER EXTENSION pg_eviltransform UPDATE TO '0.1.0';
 ```
 
-Version 0.0.9 fixes cached geometry bounds that could reject valid spatial
-matches. Recompute stored custom-transform results from the original geometries,
-refresh affected materialized views, and rebuild expression indexes using these transforms. Updating the
-library alone does not repair previously stored results or index entries.
+Upgrades from 0.0.8 or earlier fix cached geometry bounds that could reject
+valid spatial matches; upgrades from 0.0.9 or earlier also tighten the China
+region check to separated latitude-band rectangles covering Mainland China,
+Hong Kong, Macau, and Taiwan. Recompute stored custom-transform results from
+the original geometries, refresh affected materialized views, and rebuild
+expression indexes using these transforms. Updating the library alone does not
+repair previously stored results or index entries.
 
 ## Usage
 

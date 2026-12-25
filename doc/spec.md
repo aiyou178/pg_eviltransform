@@ -1,4 +1,4 @@
-# `pg_eviltransform` Specification & Audit (v0.0.9, unreleased)
+# `pg_eviltransform` Specification & Audit (v0.1.0)
 
 ## 1. Purpose & Runtime Matrix
 
@@ -130,7 +130,7 @@ Given input geometry with `src_srid = ST_SRID(geom)` and target `dst_srid`:
 ## 5. Audit Resolution
 
 The original audit described v0.0.8. The following reconciles its claims with
-the source and the v0.0.9 changes. Released migration files are unchanged.
+the source and the v0.0.9–v0.1.0 changes. Released migration files are unchanged.
 
 | Finding | Resolution |
 | --- | --- |
@@ -151,15 +151,17 @@ the source and the v0.0.9 changes. Released migration files are unchanged.
 
 ### Upgrade
 
-Install the 0.0.9 shared library and SQL files, then run:
+Install the 0.1.0 shared library and SQL files, then run:
 
 ```sql
-ALTER EXTENSION pg_eviltransform UPDATE TO '0.0.9';
+ALTER EXTENSION pg_eviltransform UPDATE TO '0.1.0';
 ```
 
-The new 0.0.8--0.0.9 migration replaces text-overload bodies in place, preserving
-their function OIDs, argument names and dependent objects. It discovers both
-extension schemas from PostgreSQL catalogs rather than assuming public.
+The 0.0.8--0.0.9 migration replaces text-overload bodies in place, preserving
+their function OIDs, argument names and dependent objects, and discovers both
+extension schemas from PostgreSQL catalogs rather than assuming public. The
+0.0.9--0.1.0 migration updates extension metadata in place with identical SQL
+signatures and symbol ABI.
 
 Recompute stored custom-transform results from the original source geometries,
 refresh affected materialized views, and rebuild expression indexes using these transforms. Library replacement does
