@@ -1,3 +1,4 @@
+mod china_bounds;
 pub mod coord;
 pub mod ewkb;
 pub mod gserialized;
@@ -2705,6 +2706,100 @@ mod extension {
                      OR ST_NPoints(out_g) <> ST_NPoints(solid)
                      OR NOT (out_g && ST_PointN(ST_ExteriorRing(ST_GeometryN(out_g, 1)), 1)) THEN
                     RAISE EXCEPTION 'solid extended-flag geometry transform failed';
+                  END IF;
+                END $$",
+            )
+            .unwrap();
+        }
+
+        #[pg_test]
+        fn test_china_border_and_overseas_no_op() {
+            Spi::run(
+                "DO $$
+                DECLARE
+                  g geometry;
+                  out_gcj geometry;
+                  out_bd geometry;
+                  back_gcj geometry;
+                  back_bd geometry;
+                  line_in geometry;
+                  line_out geometry;
+                  r record;
+                BEGIN
+                  -- Neighboring countries and overseas points inside the legacy single bbox stay exact WGS-84.
+                  FOR r IN
+                    SELECT * FROM (VALUES
+                      ('Seoul', 126.9780, 37.5665),
+                      ('Tokyo', 139.6503, 35.6762),
+                      ('Yonaguni', 122.9920, 24.4680),
+                      ('Basco', 121.9702, 20.4487),
+                      ('Vladivostok', 131.8855, 43.1155),
+                      ('Khabarovsk', 135.0719, 48.4802),
+                      ('Ulaanbaatar', 106.9057, 47.8864),
+                      ('Kathmandu', 85.3240, 27.7172),
+                      ('Hanoi', 105.8342, 21.0278),
+                      ('Manila', 120.9842, 14.5995),
+                      ('Singapore', 103.8198, 1.3521)
+                    ) AS v(name, lng, lat)
+                  LOOP
+                    g := ST_SetSRID(ST_MakePoint(r.lng, r.lat), 4326);
+                    out_gcj := ST_EvilTransform(g, 990001);
+                    out_bd := ST_EvilTransform(g, 990002);
+                    IF ST_SRID(out_gcj) <> 990001 OR ST_X(out_gcj) <> r.lng OR ST_Y(out_gcj) <> r.lat THEN
+                      RAISE EXCEPTION '% unexpectedly shifted by 4326->990001', r.name;
+                    END IF;
+                    IF ST_SRID(out_bd) <> 990002 OR ST_X(out_bd) <> r.lng OR ST_Y(out_bd) <> r.lat THEN
+                      RAISE EXCEPTION '% unexpectedly shifted by 4326->990002', r.name;
+                    END IF;
+                    IF ST_X(ST_EvilTransform(out_gcj, 990002)) <> r.lng
+                       OR ST_Y(ST_EvilTransform(out_gcj, 990002)) <> r.lat THEN
+                      RAISE EXCEPTION '% unexpectedly shifted by 990001->990002', r.name;
+                    END IF;
+                  END LOOP;
+
+                  -- Mainland China, Hong Kong, Macau, and Taiwan points transform and round-trip cleanly.
+                  FOR r IN
+                    SELECT * FROM (VALUES
+                      ('Heihe', 127.5280, 50.2450),
+                      ('Dongji', 135.0400, 48.3740),
+                      ('Wusuli', 123.2620, 53.5580),
+                      ('Simuhana', 73.9200, 39.6980),
+                      ('Sanya', 109.5120, 18.2528),
+                      ('HongKong', 114.1589, 22.2819),
+                      ('Macau', 113.5439, 22.1987),
+                      ('HZMB', 113.7800, 22.2830),
+                      ('Taipei', 121.5654, 25.0330),
+                      ('Kaohsiung', 120.3014, 22.6273),
+                      ('Kinmen', 118.3760, 24.4490),
+                      ('Matsu', 119.9360, 26.1580)
+                    ) AS v(name, lng, lat)
+                  LOOP
+                    g := ST_SetSRID(ST_MakePoint(r.lng, r.lat), 4326);
+                    out_gcj := ST_EvilTransform(g, 990001);
+                    out_bd := ST_EvilTransform(g, 990002);
+                    back_gcj := ST_EvilTransform(out_gcj, 4326);
+                    back_bd := ST_EvilTransform(out_bd, 4326);
+                    IF ST_X(out_gcj) = r.lng AND ST_Y(out_gcj) = r.lat THEN
+                      RAISE EXCEPTION '% was not shifted by 4326->990001', r.name;
+                    END IF;
+                    IF abs(ST_X(out_bd) - ST_X(out_gcj)) < 1e-3 OR abs(ST_Y(out_bd) - ST_Y(out_gcj)) < 1e-3 THEN
+                      RAISE EXCEPTION '% missing BD-09 offset', r.name;
+                    END IF;
+                    IF abs(ST_X(back_gcj) - r.lng) > 1e-4 OR abs(ST_Y(back_gcj) - r.lat) > 1e-4 THEN
+                      RAISE EXCEPTION '% failed GCJ round-trip', r.name;
+                    END IF;
+                    IF abs(ST_X(back_bd) - r.lng) > 1e-4 OR abs(ST_Y(back_bd) - r.lat) > 1e-4 THEN
+                      RAISE EXCEPTION '% failed BD round-trip', r.name;
+                    END IF;
+                  END LOOP;
+
+                  -- LineString straddling Taiwan and Yonaguni (Japan) transforms only the inside vertex.
+                  line_in := ST_GeomFromText('LINESTRING(121.5654 25.0330, 122.9920 24.4680)', 4326);
+                  line_out := ST_EvilTransform(line_in, 990002);
+                  IF ST_X(ST_PointN(line_out, 1)) = 121.5654
+                     OR ST_X(ST_PointN(line_out, 2)) <> 122.9920
+                     OR ST_Y(ST_PointN(line_out, 2)) <> 24.4680 THEN
+                    RAISE EXCEPTION 'straddling linestring did not preserve outside vertex';
                   END IF;
                 END $$",
             )

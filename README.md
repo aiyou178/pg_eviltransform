@@ -118,8 +118,11 @@ zones require their own explicit EPSG codes.
 
 An explicit `from_proj` overrides the geometry's SRID without first converting
 its coordinates, just as in PostGIS. Custom transforms preserve Z/M ordinates;
-outside the China bounding box (72.004-137.8347 E, 0.8293-55.8271 N), native
-GCJ02/BD09 steps leave X/Y unchanged. Text aliases ignore case and surrounding spaces.
+outside the China region (Mainland China, Hong Kong, Macau, and Taiwan,
+represented as direct-indexed `0.0625`-degree latitude-band rectangles
+excluding neighboring countries and overseas regions), native GCJ02/BD09
+transforms leave X/Y unchanged while updating the SRID. Text aliases ignore
+case and surrounding spaces.
 All overloads resolve PostGIS in its owning schema; callers can use qualified
 extension functions with a restricted `search_path`.
 
