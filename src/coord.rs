@@ -1,5 +1,7 @@
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
+use crate::china_bounds::in_china;
+
 const EARTH_R: f64 = 6_378_137.0;
 const EE: f64 = 0.006_693_421_622_965_943_23;
 const X_PI_OVER_PI: f64 = 3000.0 / 180.0;
@@ -34,11 +36,6 @@ pub enum TransformKind {
     Bd2Gcj,
     Wgs2Bd,
     Bd2Wgs,
-}
-
-#[inline(always)]
-fn in_china(lat: f64, lng: f64) -> bool {
-    lng >= 72.004 && lng <= 137.8347 && lat >= 0.8293 && lat <= 55.8271
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -609,14 +606,21 @@ pub fn bd2gcj(lat: f64, lng: f64) -> (f64, f64) {
 
 #[inline(always)]
 pub fn wgs2bd(lat: f64, lng: f64) -> (f64, f64) {
-    let (gcj_lat, gcj_lng) = wgs2gcj(lat, lng);
-    gcj2bd(gcj_lat, gcj_lng)
+    if !in_china(lat, lng) {
+        return (lat, lng);
+    }
+    let (d_lat, d_lng) = delta_in_china(lat, lng);
+    gcj2bd_in_china(lat + d_lat, lng + d_lng)
 }
 
 #[inline(always)]
 pub fn bd2wgs(lat: f64, lng: f64) -> (f64, f64) {
-    let (gcj_lat, gcj_lng) = bd2gcj(lat, lng);
-    gcj2wgs(gcj_lat, gcj_lng)
+    if !in_china(lat, lng) {
+        return (lat, lng);
+    }
+    let (gcj_lat, gcj_lng) = bd2gcj_in_china(lat, lng);
+    let (d_lat, d_lng) = delta_in_china(gcj_lat, gcj_lng);
+    (gcj_lat - d_lat, gcj_lng - d_lng)
 }
 
 #[inline(always)]
@@ -632,7 +636,7 @@ pub fn apply(kind: TransformKind, lat: f64, lng: f64) -> (f64, f64) {
 }
 
 /// Transforms two `(lat, lng)` points together using 2-lane SIMD when both lie
-/// inside the China bounding box, falling back to per-point guards at the boundary.
+/// inside the China region, falling back to per-point guards at the boundary.
 #[inline(always)]
 pub fn apply_pair(
     kind: TransformKind,
@@ -673,27 +677,17 @@ pub fn apply_pair(
                 let (d_lat, d_lng) = delta_in_china_x2(lat, lng);
                 let gcj_lat = lat.add(d_lat);
                 let gcj_lng = lng.add(d_lng);
-                let [gla0, gla1] = gcj_lat.to_array();
-                let [gln0, gln1] = gcj_lng.to_array();
-                if in_china(gla0, gln0) && in_china(gla1, gln1) {
-                    let (ola, oln) = gcj2bd_in_china_x2(gcj_lat, gcj_lng);
-                    let [ola0, ola1] = ola.to_array();
-                    let [oln0, oln1] = oln.to_array();
-                    return ((ola0, oln0), (ola1, oln1));
-                }
-                return (gcj2bd(gla0, gln0), gcj2bd(gla1, gln1));
+                let (ola, oln) = gcj2bd_in_china_x2(gcj_lat, gcj_lng);
+                let [ola0, ola1] = ola.to_array();
+                let [oln0, oln1] = oln.to_array();
+                return ((ola0, oln0), (ola1, oln1));
             }
             TransformKind::Bd2Wgs => {
                 let (gcj_lat, gcj_lng) = bd2gcj_in_china_x2(lat, lng);
-                let [gla0, gla1] = gcj_lat.to_array();
-                let [gln0, gln1] = gcj_lng.to_array();
-                if in_china(gla0, gln0) && in_china(gla1, gln1) {
-                    let (d_lat, d_lng) = delta_in_china_x2(gcj_lat, gcj_lng);
-                    let [ola0, ola1] = gcj_lat.sub(d_lat).to_array();
-                    let [oln0, oln1] = gcj_lng.sub(d_lng).to_array();
-                    return ((ola0, oln0), (ola1, oln1));
-                }
-                return (gcj2wgs(gla0, gln0), gcj2wgs(gla1, gln1));
+                let (d_lat, d_lng) = delta_in_china_x2(gcj_lat, gcj_lng);
+                let [ola0, ola1] = gcj_lat.sub(d_lat).to_array();
+                let [oln0, oln1] = gcj_lng.sub(d_lng).to_array();
+                return ((ola0, oln0), (ola1, oln1));
             }
         }
     }
@@ -737,32 +731,23 @@ mod tests {
 
     fn ref_apply(kind: TransformKind, lat: f64, lng: f64) -> (f64, f64) {
         const X_PI: f64 = PI * 3000.0 / 180.0;
-        let w2g = |la: f64, ln: f64| {
-            if !in_china(la, ln) {
-                return (la, ln);
-            }
+        if !in_china(lat, lng) {
+            return (lat, lng);
+        }
+        let w2g_raw = |la: f64, ln: f64| {
             let (dl, dn) = ref_delta(la, ln);
             (la + dl, ln + dn)
         };
-        let g2w = |la: f64, ln: f64| {
-            if !in_china(la, ln) {
-                return (la, ln);
-            }
+        let g2w_raw = |la: f64, ln: f64| {
             let (dl, dn) = ref_delta(la, ln);
             (la - dl, ln - dn)
         };
-        let g2b = |la: f64, ln: f64| {
-            if !in_china(la, ln) {
-                return (la, ln);
-            }
+        let g2b_raw = |la: f64, ln: f64| {
             let z = ln.hypot(la) + 0.00002 * (la * X_PI).sin();
             let theta = la.atan2(ln) + 0.000003 * (ln * X_PI).cos();
             (z * theta.sin() + 0.006, z * theta.cos() + 0.0065)
         };
-        let b2g = |la: f64, ln: f64| {
-            if !in_china(la, ln) {
-                return (la, ln);
-            }
+        let b2g_raw = |la: f64, ln: f64| {
             let x = ln - 0.0065;
             let y = la - 0.006;
             let z = x.hypot(y) - 0.00002 * (y * X_PI).sin();
@@ -770,17 +755,17 @@ mod tests {
             (z * theta.sin(), z * theta.cos())
         };
         match kind {
-            TransformKind::Wgs2Gcj => w2g(lat, lng),
-            TransformKind::Gcj2Wgs => g2w(lat, lng),
-            TransformKind::Gcj2Bd => g2b(lat, lng),
-            TransformKind::Bd2Gcj => b2g(lat, lng),
+            TransformKind::Wgs2Gcj => w2g_raw(lat, lng),
+            TransformKind::Gcj2Wgs => g2w_raw(lat, lng),
+            TransformKind::Gcj2Bd => g2b_raw(lat, lng),
+            TransformKind::Bd2Gcj => b2g_raw(lat, lng),
             TransformKind::Wgs2Bd => {
-                let (la, ln) = w2g(lat, lng);
-                g2b(la, ln)
+                let (la, ln) = w2g_raw(lat, lng);
+                g2b_raw(la, ln)
             }
             TransformKind::Bd2Wgs => {
-                let (la, ln) = b2g(lat, lng);
-                g2w(la, ln)
+                let (la, ln) = b2g_raw(lat, lng);
+                g2w_raw(la, ln)
             }
         }
     }
@@ -804,22 +789,28 @@ mod tests {
         let mut pts = vec![
             (0.8293, 72.004),
             (55.8271, 137.8347),
-            (0.8293, 137.8347),
-            (55.8271, 72.004),
-            (0.8292, 72.004),
-            (55.8272, 137.8347),
+            (18.125, 109.56),
+            (53.558, 123.262),
+            (50.245, 127.528),
+            (48.374, 135.040),
             (35.0, 105.0),
             (30.0, 120.0),
             (39.9042, 116.4074),
             (22.5431, 114.0579),
             (45.0, 126.5),
             (18.25, 109.5),
-            (0.82935, 72.0045),
-            (55.82705, 137.83465),
+            (25.0330, 121.5654),
+            (39.9042, 116.4074),
+            (22.2819, 114.1589),
+            (37.5665, 126.9780),
+            (39.6980, 73.9200),
+            (27.7172, 85.3240),
+            (43.8256, 87.6168),
+            (47.8864, 106.9057),
         ];
         for _ in 0..4000 {
-            let lat = 0.8293 + next_f64() * (55.8271 - 0.8293);
-            let lng = 72.004 + next_f64() * (137.8347 - 72.004);
+            let lat = 17.5 + next_f64() * (54.5 - 17.5);
+            let lng = 73.0 + next_f64() * (136.0 - 73.0);
             pts.push((lat, lng));
         }
 
@@ -865,19 +856,128 @@ mod tests {
 
     #[test]
     fn test_out_of_china_not_changed() {
-        let (lat, lng) = wgs2gcj(30.0, -120.0);
-        assert_eq!(lat, 30.0);
-        assert_eq!(lng, -120.0);
+        let outside = [
+            (30.0, -120.0),
+            (37.5665, 126.9780), // Seoul
+            (35.6762, 139.6503), // Tokyo
+            (24.4680, 122.9920), // Yonaguni
+            (20.4487, 121.9702), // Basco (Batanes)
+            (43.1155, 131.8855), // Vladivostok
+            (48.4802, 135.0719), // Khabarovsk
+            (47.8864, 106.9057), // Ulaanbaatar
+            (27.7172, 85.3240),  // Kathmandu
+            (28.6139, 77.2090),  // New Delhi
+            (21.0278, 105.8342), // Hanoi
+            (14.5995, 120.9842), // Manila
+            (1.3521, 103.8198),  // Singapore
+        ];
+        for (lat, lng) in outside {
+            for kind in [
+                TransformKind::Wgs2Gcj,
+                TransformKind::Gcj2Wgs,
+                TransformKind::Gcj2Bd,
+                TransformKind::Bd2Gcj,
+                TransformKind::Wgs2Bd,
+                TransformKind::Bd2Wgs,
+            ] {
+                assert_eq!(apply(kind, lat, lng), (lat, lng), "{kind:?} shifted ({lat}, {lng})");
+            }
+        }
+    }
+
+    #[test]
+    fn test_border_cities_transform_and_round_trip() {
+        let border_cities = [
+            ("Heihe", 50.2450, 127.5280),
+            ("Wusuli Shoal", 53.5580, 123.2620),
+            ("Dongji Plaza", 48.3740, 135.0400),
+            ("Fangchuan", 42.4580, 130.6120),
+            ("Dandong", 40.0005, 124.3544),
+            ("Simuhana", 39.6980, 73.9200),
+            ("Kashgar", 39.4677, 75.9898),
+            ("Horgos", 44.2140, 80.4090),
+            ("Gyirong", 28.2780, 85.3790),
+            ("Ruili", 24.0120, 97.8510),
+            ("Hekou", 22.5290, 103.9390),
+            ("Dongxing", 21.5470, 107.9720),
+            ("Sanya", 18.2528, 109.5120),
+            ("Hong Kong", 22.2819, 114.1589),
+            ("Macau", 22.1987, 113.5439),
+            ("HK-Zhuhai-Macau Bridge", 22.2830, 113.7800),
+            ("Taipei", 25.0330, 121.5654),
+            ("Kaohsiung", 22.6273, 120.3014),
+            ("Eluanbi Cape", 21.9022, 120.8520),
+            ("Penghu", 23.5711, 119.5793),
+            ("Kinmen", 24.4490, 118.3760),
+            ("Matsu", 26.1580, 119.9360),
+        ];
+        for (name, lat, lng) in border_cities {
+            let (glat, glng) = wgs2gcj(lat, lng);
+            assert!(
+                (glat - lat).abs() > 1e-5 || (glng - lng).abs() > 1e-5,
+                "{name} was not transformed by wgs2gcj"
+            );
+            let (wlat, wlng) = gcj2wgs(glat, glng);
+            assert!(
+                (wlat - lat).abs() < 1e-4 && (wlng - lng).abs() < 1e-4,
+                "{name} gcj round-trip drift too large: ({wlat}, {wlng}) vs ({lat}, {lng})"
+            );
+
+            let (blat, blng) = wgs2bd(lat, lng);
+            assert!(
+                (blat - glat).abs() > 1e-3 && (blng - glng).abs() > 1e-3,
+                "{name} did not apply BD-09 offset"
+            );
+            let (bwlat, bwlng) = bd2wgs(blat, blng);
+            assert!(
+                (bwlat - lat).abs() < 1e-4 && (bwlng - lng).abs() < 1e-4,
+                "{name} bd round-trip drift too large: ({bwlat}, {bwlng}) vs ({lat}, {lng})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_chained_transforms_never_half_shift_on_rectangle_edge() {
+        // Walk eastward across Shanghai's latitude band to find the exact last inside point.
+        let lat = 31.23;
+        let mut lng = 121.5;
+        while in_china(lat, lng + 0.0005) {
+            lng += 0.0005;
+        }
+        assert!(in_china(lat, lng));
+        assert!(!in_china(lat, lng + 0.001));
+
+        let (glat, glng) = wgs2gcj(lat, lng);
+        let (blat, blng) = wgs2bd(lat, lng);
+        // Even though (glat, glng) shifts eastward past the band edge, wgs2bd must still
+        // apply the full BD-09 step rather than returning an unshifted GCJ-02 coordinate.
+        assert!(!in_china(glat, glng));
+        assert!((blat - glat).abs() > 0.005);
+        assert!((blng - glng).abs() > 0.005);
     }
 
     #[test]
     fn test_nan_ordinates_do_not_corrupt_finite_partner() {
-        let (lat, lng) = wgs2gcj(30.0, f64::NAN);
-        assert_eq!(lat, 30.0);
-        assert!(lng.is_nan());
+        for kind in [
+            TransformKind::Wgs2Gcj,
+            TransformKind::Gcj2Wgs,
+            TransformKind::Gcj2Bd,
+            TransformKind::Bd2Gcj,
+            TransformKind::Wgs2Bd,
+            TransformKind::Bd2Wgs,
+        ] {
+            let (lat, lng) = apply(kind, 30.0, f64::NAN);
+            assert_eq!(lat, 30.0, "{kind:?}");
+            assert!(lng.is_nan(), "{kind:?}");
 
-        let (lat, lng) = gcj2bd(f64::NAN, 120.0);
-        assert!(lat.is_nan());
-        assert_eq!(lng, 120.0);
+            let (lat, lng) = apply(kind, f64::NAN, 120.0);
+            assert!(lat.is_nan(), "{kind:?}");
+            assert_eq!(lng, 120.0, "{kind:?}");
+
+            let ((la0, ln0), (la1, ln1)) = apply_pair(kind, 30.0, f64::NAN, 39.9, 116.4);
+            assert_eq!(la0, 30.0, "{kind:?}");
+            assert!(ln0.is_nan(), "{kind:?}");
+            assert_eq!((la1, ln1), apply(kind, 39.9, 116.4), "{kind:?}");
+        }
     }
 }
