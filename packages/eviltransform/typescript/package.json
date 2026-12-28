@@ -1,0 +1,44 @@
+{
+  "name": "eviltransform-fast",
+  "version": "0.1.0",
+  "description": "WGS-84, GCJ-02 and BD-09 transforms with WebAssembly SIMD",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aiyou178/pg_eviltransform.git",
+    "directory": "packages/eviltransform/typescript"
+  },
+  "keywords": [
+    "gis",
+    "coordinates",
+    "gcj02",
+    "bd09",
+    "wgs84"
+  ],
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "node ../../../scripts/build-npm.mjs eviltransform",
+    "prepack": "npm run build"
+  }
+}

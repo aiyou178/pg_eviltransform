@@ -8,6 +8,14 @@
 
 为 PostGIS 增加 GCJ02、BD09、CGCS2000 坐标转换，以及精确的 Jenks 自然断点分箱。
 
+无需 PostgreSQL 即可使用[独立库](packages/README.md)，详见[性能对比及复现方法](benchmarks/README.md)。
+以下六个包待发布，不包含在 PostgreSQL 扩展 v0.1.0 发行版中。
+
+| 功能 | Python (PyPI) | TypeScript / JavaScript (npm) | Rust (crates.io) |
+| --- | --- | --- | --- |
+| 坐标转换 | [eviltransform-fast](packages/eviltransform/python) | [eviltransform-fast](packages/eviltransform/typescript) | [eviltransform](packages/eviltransform/rust) |
+| 自然断点 | [jenksbins](packages/jenksbins/python) | [jenksbins](packages/jenksbins/typescript) | [jenksbins](packages/jenksbins/rust) |
+
 ## 安装
 
 依赖 PostGIS，以及满足以下最低版本要求的 PostgreSQL。服务器运行时和构建头文件
@@ -184,7 +192,7 @@ Debian 构建环境见[基准镜像 Dockerfile](docker/Dockerfile.benchmark-trix
 rustup toolchain install 1.99.1 --profile minimal
 cargo install --locked cargo-pgrx --version 0.20.1
 cargo pgrx init --pg19=/usr/lib/postgresql/19/bin/pg_config
-cargo test --locked --lib
+cargo test --locked -p pg_eviltransform -p eviltransform -p jenksbins
 cargo pgrx package --release --no-default-features --features pg19 \
   --pg-config /usr/lib/postgresql/19/bin/pg_config
 cargo pgrx test pg19 --release --no-default-features --features pg_test

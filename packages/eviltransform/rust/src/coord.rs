@@ -3,7 +3,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, PI};
 use crate::china_bounds::in_china;
 
 const EARTH_R: f64 = 6_378_137.0;
-const EE: f64 = 0.006_693_421_622_965_943_23;
+const EE: f64 = 0.006_693_421_622_965_943;
 const X_PI_OVER_PI: f64 = 3000.0 / 180.0;
 const DEG_TO_RAD: f64 = PI / 180.0;
 const LAT_SCALE: f64 = 180.0 / (EARTH_R * (1.0 - EE) * PI);
@@ -36,6 +36,20 @@ pub enum TransformKind {
     Bd2Gcj,
     Wgs2Bd,
     Bd2Wgs,
+}
+
+impl TransformKind {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "wgs2gcj" => Some(Self::Wgs2Gcj),
+            "gcj2wgs" => Some(Self::Gcj2Wgs),
+            "gcj2bd" => Some(Self::Gcj2Bd),
+            "bd2gcj" => Some(Self::Bd2Gcj),
+            "wgs2bd" => Some(Self::Wgs2Bd),
+            "bd2wgs" => Some(Self::Bd2Wgs),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -101,11 +115,7 @@ mod simd {
         }
 
         #[inline(always)]
-        pub fn sincospi_select(
-            s: Self,
-            c: Self,
-            rounded_magic: Self,
-        ) -> (Self, Self) {
+        pub fn sincospi_select(s: Self, c: Self, rounded_magic: Self) -> (Self, Self) {
             unsafe {
                 let bits = vreinterpretq_u64_f64(rounded_magic.0);
                 let one = vdupq_n_u64(1);
@@ -115,8 +125,10 @@ mod simd {
                 let cos_sign = vshlq_n_u64::<62>(vandq_u64(vaddq_u64(bits, one), two));
                 let s_sel = vbslq_f64(swap_mask, c.0, s.0);
                 let c_sel = vbslq_f64(swap_mask, s.0, c.0);
-                let sin_out = vreinterpretq_f64_u64(veorq_u64(vreinterpretq_u64_f64(s_sel), sin_sign));
-                let cos_out = vreinterpretq_f64_u64(veorq_u64(vreinterpretq_u64_f64(c_sel), cos_sign));
+                let sin_out =
+                    vreinterpretq_f64_u64(veorq_u64(vreinterpretq_u64_f64(s_sel), sin_sign));
+                let cos_out =
+                    vreinterpretq_f64_u64(veorq_u64(vreinterpretq_u64_f64(c_sel), cos_sign));
                 (Self(sin_out), Self(cos_out))
             }
         }
@@ -188,11 +200,7 @@ mod simd {
         }
 
         #[inline(always)]
-        pub fn sincospi_select(
-            s: Self,
-            c: Self,
-            rounded_magic: Self,
-        ) -> (Self, Self) {
+        pub fn sincospi_select(s: Self, c: Self, rounded_magic: Self) -> (Self, Self) {
             unsafe {
                 let bits = _mm_castpd_si128(rounded_magic.0);
                 let one = _mm_set1_epi64x(1);
@@ -208,13 +216,24 @@ mod simd {
                 )));
                 let s_sel = _mm_or_pd(_mm_and_pd(swap_mask, c.0), _mm_andnot_pd(swap_mask, s.0));
                 let c_sel = _mm_or_pd(_mm_and_pd(swap_mask, s.0), _mm_andnot_pd(swap_mask, c.0));
-                (Self(_mm_xor_pd(s_sel, sin_sign)), Self(_mm_xor_pd(c_sel, cos_sign)))
+                (
+                    Self(_mm_xor_pd(s_sel, sin_sign)),
+                    Self(_mm_xor_pd(c_sel, cos_sign)),
+                )
             }
         }
     }
 }
 
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[path = "wasm_simd.rs"]
+mod simd;
+
+#[cfg(not(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+)))]
 mod simd {
     #[derive(Clone, Copy)]
     pub struct F64x2(pub [f64; 2]);
@@ -274,11 +293,7 @@ mod simd {
         }
 
         #[inline(always)]
-        pub fn sincospi_select(
-            s: Self,
-            c: Self,
-            rounded_magic: Self,
-        ) -> (Self, Self) {
+        pub fn sincospi_select(s: Self, c: Self, rounded_magic: Self) -> (Self, Self) {
             let mut sin_out = [0.0; 2];
             let mut cos_out = [0.0; 2];
             for idx in 0..2 {
@@ -325,7 +340,7 @@ fn sincos_poly_x2(a: F64x2) -> (F64x2, F64x2) {
     (sin_val, cos_val)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn sincospi_x2(t: F64x2) -> (F64x2, F64x2) {
     let magic = F64x2::splat(ROUND_MAGIC);
     let u = t.add(t);
@@ -338,20 +353,12 @@ fn sincospi_x2(t: F64x2) -> (F64x2, F64x2) {
 }
 
 #[inline(always)]
-fn sincos_lat_china_scalar(lat: f64) -> (f64, f64) {
-    let angle = (lat - 45.0) * DEG_TO_RAD;
-    let a2 = angle * angle;
-    let a4 = a2 * a2;
-    let a8 = a4 * a4;
-    let s_lo = a2.mul_add(S3, S2).mul_add(a4, a2.mul_add(S1, 1.0));
-    let s_hi = a2.mul_add(S7, S6).mul_add(a4, a2.mul_add(S5, S4));
-    let sa = angle * s_hi.mul_add(a8, s_lo);
-
-    let c_lo = a2.mul_add(C3, C2).mul_add(a4, a2.mul_add(C1, 1.0));
-    let c_hi = a2.mul_add(C7, C6).mul_add(a4, a2.mul_add(C5, C4));
-    let ca = c_hi.mul_add(a8, c_lo) + a8 * a8 * C8;
-
-    ((ca + sa) * FRAC_1_SQRT_2, (ca - sa) * FRAC_1_SQRT_2)
+fn scalar_fma(value: f64, factor: f64, offset: f64) -> f64 {
+    if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
+        value.mul_add(factor, offset)
+    } else {
+        value * factor + offset
+    }
 }
 
 #[inline(always)]
@@ -362,7 +369,7 @@ fn sincos_lat_china_x2(lat: F64x2) -> (F64x2, F64x2) {
     (ca.add(sa).mul(k), ca.sub(sa).mul(k))
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn delta_in_china(lat: f64, lng: f64) -> (f64, f64) {
     let x = lng - 105.0;
     let y = lat - 35.0;
@@ -389,26 +396,28 @@ fn delta_in_china(lat: f64, lng: f64) -> (f64, f64) {
     let sx_6 = sx_2 * (3.0 - 4.0 * sx_2 * sx_2);
 
     let shared_trig = 20.0 * (sx_6 + sx_2);
-    let mut d_lat = (shared_trig + 20.0 * sy_1 + 40.0 * sy_3 + 160.0 * sy_12 + 320.0 * sy_30)
-        * (2.0 / 3.0);
-    let mut d_lng = (shared_trig + 20.0 * sx_1 + 40.0 * sx_3 + 150.0 * sx_12 + 300.0 * sx_30)
-        * (2.0 / 3.0);
+    let mut d_lat =
+        (shared_trig + 20.0 * sy_1 + 40.0 * sy_3 + 160.0 * sy_12 + 320.0 * sy_30) * (2.0 / 3.0);
+    let mut d_lng =
+        (shared_trig + 20.0 * sx_1 + 40.0 * sx_3 + 150.0 * sx_12 + 300.0 * sx_30) * (2.0 / 3.0);
 
     let xy_prod = x * y;
     let abs_x = x.abs().sqrt();
     d_lat += -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * xy_prod + 0.2 * abs_x;
     d_lng += 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * xy_prod + 0.1 * abs_x;
 
-    let (sin_lat, cos_lat) = sincos_lat_china_scalar(lat);
-    let magic = (-EE).mul_add(sin_lat * sin_lat, 1.0);
+    let (sine, cosine) = sincos_lat_china_x2(F64x2::splat(lat));
+    let sin_lat = sine.to_array()[0];
+    let cos_lat = cosine.to_array()[0];
+    let magic = scalar_fma(-EE, sin_lat * sin_lat, 1.0);
     let sqrt_magic = magic.sqrt();
 
-    d_lat = d_lat * (magic * sqrt_magic * LAT_SCALE);
+    d_lat *= magic * sqrt_magic * LAT_SCALE;
     d_lng = (d_lng * (sqrt_magic * LNG_SCALE)) / cos_lat;
     (d_lat, d_lng)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn delta_in_china_x2(lat: F64x2, lng: F64x2) -> (F64x2, F64x2) {
     let x = lng.sub(F64x2::splat(105.0));
     let y = lat.sub(F64x2::splat(35.0));
@@ -456,30 +465,26 @@ fn delta_in_china_x2(lat: F64x2, lng: F64x2) -> (F64x2, F64x2) {
 
     let xy = x.mul(y);
     let abs_x = x.abs().sqrt();
-    d_lat = d_lat.add(
-        F64x2::splat(0.2).fma(
-            abs_x,
-            F64x2::splat(0.1).fma(
-                xy,
-                F64x2::splat(0.2).fma(
-                    y.mul(y),
-                    F64x2::splat(3.0).fma(y, F64x2::splat(2.0).fma(x, F64x2::splat(-100.0))),
-                ),
-            ),
-        ),
-    );
-    d_lng = d_lng.add(
+    d_lat = d_lat.add(F64x2::splat(0.2).fma(
+        abs_x,
         F64x2::splat(0.1).fma(
-            abs_x,
-            F64x2::splat(0.1).fma(
-                xy,
-                F64x2::splat(0.1).fma(
-                    x.mul(x),
-                    F64x2::splat(2.0).fma(y, x.add(F64x2::splat(300.0))),
-                ),
+            xy,
+            F64x2::splat(0.2).fma(
+                y.mul(y),
+                F64x2::splat(3.0).fma(y, F64x2::splat(2.0).fma(x, F64x2::splat(-100.0))),
             ),
         ),
-    );
+    ));
+    d_lng = d_lng.add(F64x2::splat(0.1).fma(
+        abs_x,
+        F64x2::splat(0.1).fma(
+            xy,
+            F64x2::splat(0.1).fma(
+                x.mul(x),
+                F64x2::splat(2.0).fma(y, x.add(F64x2::splat(300.0))),
+            ),
+        ),
+    ));
 
     let (sin_lat, cos_lat) = sincos_lat_china_x2(lat);
     let magic = F64x2::splat(-EE).fma(sin_lat.mul(sin_lat), F64x2::splat(1.0));
@@ -492,7 +497,7 @@ fn delta_in_china_x2(lat: F64x2, lng: F64x2) -> (F64x2, F64x2) {
     (d_lat, d_lng)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn gcj2bd_in_china(lat: f64, lng: f64) -> (f64, f64) {
     let (s_v, c_v) = sincospi_x2(F64x2::new(lat * X_PI_OVER_PI, lng * X_PI_OVER_PI));
     let sin_y = s_v.to_array()[0];
@@ -502,15 +507,15 @@ fn gcj2bd_in_china(lat: f64, lng: f64) -> (f64, f64) {
     let dz = 0.000_02 * sin_y;
     let dt = 0.000_003 * cos_x;
     let dt2 = dt * dt;
-    let sin_dt = dt * (-1.0 / 6.0_f64).mul_add(dt2, 1.0);
-    let cos_dt = (-0.5_f64).mul_add(dt2, 1.0);
+    let sin_dt = dt * scalar_fma(-1.0 / 6.0, dt2, 1.0);
+    let cos_dt = scalar_fma(-0.5, dt2, 1.0);
     let scale = 1.0 + dz / r;
     let out_lng = scale * (lng * cos_dt - lat * sin_dt) + 0.0065;
     let out_lat = scale * (lat * cos_dt + lng * sin_dt) + 0.006;
     (out_lat, out_lng)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn bd2gcj_in_china(lat: f64, lng: f64) -> (f64, f64) {
     let x = lng - 0.0065;
     let y = lat - 0.006;
@@ -522,15 +527,15 @@ fn bd2gcj_in_china(lat: f64, lng: f64) -> (f64, f64) {
     let dz = -0.000_02 * sin_y;
     let dt = -0.000_003 * cos_x;
     let dt2 = dt * dt;
-    let sin_dt = dt * (-1.0 / 6.0_f64).mul_add(dt2, 1.0);
-    let cos_dt = (-0.5_f64).mul_add(dt2, 1.0);
+    let sin_dt = dt * scalar_fma(-1.0 / 6.0, dt2, 1.0);
+    let cos_dt = scalar_fma(-0.5, dt2, 1.0);
     let scale = 1.0 + dz / r;
     let out_lng = scale * (x * cos_dt - y * sin_dt);
     let out_lat = scale * (y * cos_dt + x * sin_dt);
     (out_lat, out_lng)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn gcj2bd_in_china_x2(lat: F64x2, lng: F64x2) -> (F64x2, F64x2) {
     let k = F64x2::splat(X_PI_OVER_PI);
     let (sin_y, _) = sincospi_x2(lat.mul(k));
@@ -551,7 +556,7 @@ fn gcj2bd_in_china_x2(lat: F64x2, lng: F64x2) -> (F64x2, F64x2) {
     (out_lat, out_lng)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn bd2gcj_in_china_x2(lat: F64x2, lng: F64x2) -> (F64x2, F64x2) {
     let x = lng.sub(F64x2::splat(0.0065));
     let y = lat.sub(F64x2::splat(0.006));
@@ -623,7 +628,7 @@ pub fn bd2wgs(lat: f64, lng: f64) -> (f64, f64) {
     (gcj_lat - d_lat, gcj_lng - d_lng)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub fn apply(kind: TransformKind, lat: f64, lng: f64) -> (f64, f64) {
     match kind {
         TransformKind::Wgs2Gcj => wgs2gcj(lat, lng),
@@ -694,9 +699,46 @@ pub fn apply_pair(
     (apply(kind, lat0, lng0), apply(kind, lat1, lng1))
 }
 
+pub fn transform_in_place(points: &mut [[f64; 2]], kind: TransformKind) {
+    let (pairs, tail) = points.as_chunks_mut::<2>();
+    for [first, second] in pairs {
+        let (left, right) = apply_pair(kind, first[0], first[1], second[0], second[1]);
+        *first = left.into();
+        *second = right.into();
+    }
+    if let [point] = tail {
+        *point = apply(kind, point[0], point[1]).into();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_preserves_order_boundaries_and_odd_tail() {
+        let input = [
+            [39.915, 116.404],
+            [25.033, 121.5654],
+            [37.5665, 126.978],
+            [22.2819, 114.1589],
+            [22.1987, 113.5439],
+        ];
+        for name in ["wgs2gcj", "gcj2wgs", "gcj2bd", "bd2gcj", "wgs2bd", "bd2wgs"] {
+            let kind = TransformKind::from_name(name).unwrap();
+            for length in 0..=input.len() {
+                let mut output = input;
+                transform_in_place(&mut output[..length], kind);
+                for (point, [lat, lng]) in output[..length].iter().zip(input) {
+                    let expected = ref_apply(kind, lat, lng);
+                    assert!((point[0] - expected.0).abs() < 1e-12);
+                    assert!((point[1] - expected.1).abs() < 1e-12);
+                }
+                assert_eq!(input[length..], output[length..]);
+            }
+        }
+        assert_eq!(TransformKind::from_name("unknown"), None);
+    }
 
     fn ref_delta(lat: f64, lng: f64) -> (f64, f64) {
         let x = lng - 105.0;
@@ -782,7 +824,9 @@ mod tests {
         ];
         let mut state = 0x1234_5678_9abc_def0u64;
         let mut next_f64 = || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
         };
 
@@ -815,7 +859,7 @@ mod tests {
         }
 
         for kind in kinds {
-            for pair in pts.chunks_exact(2) {
+            for pair in pts.as_chunks::<2>().0 {
                 let (la0, ln0) = pair[0];
                 let (la1, ln1) = pair[1];
                 let (rla0, rln0) = ref_apply(kind, la0, ln0);
@@ -880,7 +924,11 @@ mod tests {
                 TransformKind::Wgs2Bd,
                 TransformKind::Bd2Wgs,
             ] {
-                assert_eq!(apply(kind, lat, lng), (lat, lng), "{kind:?} shifted ({lat}, {lng})");
+                assert_eq!(
+                    apply(kind, lat, lng),
+                    (lat, lng),
+                    "{kind:?} shifted ({lat}, {lng})"
+                );
             }
         }
     }

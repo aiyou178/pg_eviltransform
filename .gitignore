@@ -1,5 +1,12 @@
 /target/
 /dist/
+node_modules/
+__pycache__/
+.mypy_cache/
+.venv*/
+packages/*/typescript/dist/
+benchmarks/rust/target/
+*.tgz
 *.deb
 
 .vscode/**

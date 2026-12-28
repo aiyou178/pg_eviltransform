@@ -1,0 +1,25 @@
+[build-system]
+requires = ["maturin>=1.12,<2"]
+build-backend = "maturin"
+
+[project]
+name = "jenksbins"
+dynamic = ["version"]
+description = "Fisher-Jenks natural breaks with weighted duplicate compression"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Repository = "https://github.com/aiyou178/pg_eviltransform"
+
+[tool.maturin]
+bindings = "pyo3"
+strip = true
+include = [{ path = "jenksbins.pyi", format = "sdist" }]

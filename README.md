@@ -8,6 +8,15 @@
 
 PostGIS coordinate conversion for GCJ02, BD09 and CGCS2000, plus exact Jenks natural breaks.
 
+For use **without PostgreSQL**, see the [standalone libraries](packages/README.md)
+and [performance comparisons](benchmarks/README.md). The new distributions are
+prepared for publication, not part of the PostgreSQL v0.1.0 release.
+
+| Library | Python (PyPI) | TypeScript / JavaScript (npm) | Rust (crates.io) |
+| --- | --- | --- | --- |
+| Coordinates | [eviltransform-fast](packages/eviltransform/python) | [eviltransform-fast](packages/eviltransform/typescript) | [eviltransform](packages/eviltransform/rust) |
+| Natural breaks | [jenksbins](packages/jenksbins/python) | [jenksbins](packages/jenksbins/typescript) | [jenksbins](packages/jenksbins/rust) |
+
 ## Installation
 
 Requires PostGIS and PostgreSQL with the following minimum versions for both
@@ -196,7 +205,7 @@ See the [benchmark Dockerfile](docker/Dockerfile.benchmark-trixie) for Debian de
 rustup toolchain install 1.99.1 --profile minimal
 cargo install --locked cargo-pgrx --version 0.20.1
 cargo pgrx init --pg19=/usr/lib/postgresql/19/bin/pg_config
-cargo test --locked --lib
+cargo test --locked -p pg_eviltransform -p eviltransform -p jenksbins
 cargo pgrx package --release --no-default-features --features pg19 \
   --pg-config /usr/lib/postgresql/19/bin/pg_config
 cargo pgrx test pg19 --release --no-default-features --features pg_test

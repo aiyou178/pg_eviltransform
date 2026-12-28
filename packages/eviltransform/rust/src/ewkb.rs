@@ -1,4 +1,4 @@
-use crate::coord::{TransformKind, apply, apply_pair};
+use crate::{TransformKind, apply, apply_pair};
 
 const EWKB_Z: u32 = 0x8000_0000;
 const EWKB_M: u32 = 0x4000_0000;

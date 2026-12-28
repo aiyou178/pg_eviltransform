@@ -1,0 +1,8 @@
+numpy==2.5.5
+eviltransform==0.1.1
+pybind11-coordtransform==0.1.3
+xyconvert==0.1.2
+pyproj==3.8.0
+jenkspy==0.4.1
+ckmeans==1.2.0
+kmeans1d==0.5.1

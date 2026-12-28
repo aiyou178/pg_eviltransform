@@ -3,5 +3,11 @@ dist/
 .git/
 .DS_Store
 .venv*/
+**/node_modules/
+**/target/
+**/dist/
+**/__pycache__/
+**/.mypy_cache/
+benchmarks/
 benchmark_pg*_report*.txt
 *.log

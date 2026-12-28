@@ -1,0 +1,16 @@
+{
+  "name": "pg-eviltransform-workspace",
+  "private": true,
+  "workspaces": [
+    "packages/*/typescript"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces",
+    "pretest": "npm run build",
+    "test": "node --test tests/packages/*.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  }
+}

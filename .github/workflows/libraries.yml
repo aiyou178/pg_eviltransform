@@ -1,0 +1,257 @@
+name: Standalone libraries
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      library:
+        description: Package family
+        type: choice
+        options: [eviltransform, jenksbins]
+        required: true
+      registry:
+        description: Check only, or publish one distribution
+        type: choice
+        options: [check, pypi, npm, crates.io]
+        default: check
+        required: true
+      version:
+        description: Exact version without v (required to publish)
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  archives:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Validate names and versions
+        env:
+          LIBRARY: ${{ inputs.library }}
+          REGISTRY: ${{ inputs.registry || 'check' }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          python scripts/check-library-versions.py
+          python tests/packages/test_release.py
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+          targets: wasm32-unknown-unknown
+      - name: Verify crates
+        run: |
+          cargo test --locked -p eviltransform -p jenksbins
+          cargo publish --locked --dry-run -p eviltransform
+          cargo publish --locked --dry-run -p jenksbins
+      - name: Test standalone crate archives on Rust 1.88
+        run: |
+          cargo package --locked -p eviltransform -p jenksbins
+          rustup toolchain install 1.88.0 --profile minimal --no-self-update
+          for archive in target/package/*.crate; do
+            crate_dir="$(mktemp -d)"
+            tar -xzf "$archive" --strip-components=1 -C "$crate_dir"
+            cargo +1.88.0 test --locked --offline --manifest-path "$crate_dir/Cargo.toml"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rust-crates
+          path: target/package/*.crate
+          if-no-files-found: error
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Test packed ESM, CommonJS and TypeScript consumers
+        run: |
+          npm ci --ignore-scripts
+          bash scripts/check-npm.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm-tarballs
+          path: dist/npm/*.tgz
+          if-no-files-found: error
+      - name: Rebuild and test Python source distributions
+        run: |
+          python -m pip install maturin==1.17.1 twine mypy
+          for library in eviltransform jenksbins; do
+            maturin sdist -m "packages/$library/python/Cargo.toml" --out dist/sdist
+          done
+          python -m twine check --strict dist/sdist/*.tar.gz
+          python -m pip install dist/sdist/*.tar.gz
+          python tests/packages/test_packages.py
+          python -m mypy --strict --python-version 3.11 tests/packages/consumer.py
+          python -m mypy --strict tests/packages/consumer.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-sdist
+          path: dist/sdist/*.tar.gz
+          if-no-files-found: error
+
+  wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: PyO3/maturin-action@v1
+        with:
+          maturin-version: v1.17.1
+          rust-toolchain: 1.99.1
+          manylinux: "2014"
+          args: --release --locked -m packages/eviltransform/python/Cargo.toml --out dist
+      - uses: PyO3/maturin-action@v1
+        with:
+          maturin-version: v1.17.1
+          rust-toolchain: 1.99.1
+          manylinux: "2014"
+          args: --release --locked -m packages/jenksbins/python/Cargo.toml --out dist
+      - name: Test installed wheels
+        shell: bash
+        run: |
+          python -m pip install twine
+          python -m twine check --strict dist/*.whl
+          python -m pip install dist/*.whl
+          python tests/packages/test_packages.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-${{ matrix.os }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  compare:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [archives, wheels]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-tarballs
+          path: dist/npm
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-ubuntu-24.04
+          path: dist/python
+      - name: Compare verified outputs and timings
+        shell: bash
+        env:
+          LIBRARY: ${{ inputs.library }}
+          REGISTRY: ${{ inputs.registry }}
+        run: |
+          if [[ "$REGISTRY" == check || "$REGISTRY" == crates.io ]]; then
+            cargo run --locked --release --manifest-path benchmarks/rust/Cargo.toml | tee crates.io.tsv
+          fi
+          if [[ "$REGISTRY" == check || "$REGISTRY" == npm ]]; then
+            npm ci --ignore-scripts --prefix benchmarks/npm
+            npm install --no-save --ignore-scripts --prefix benchmarks/npm "$PWD"/dist/npm/*.tgz
+            node benchmarks/npm/compare.mjs | tee npm.tsv
+          fi
+          if [[ "$REGISTRY" == check || "$REGISTRY" == pypi ]]; then
+            python -m pip install -r benchmarks/python/requirements.txt dist/python/*.whl
+            python benchmarks/python/compare.py | tee pypi.tsv
+          fi
+          python benchmarks/report.py ./*.tsv | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ "$REGISTRY" != check ]]; then
+            python benchmarks/report.py "$REGISTRY.tsv" --require-win "$LIBRARY"
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: timings
+          path: "*.tsv"
+
+  publish:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+      && inputs.registry != 'check'
+    needs: compare
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.registry }}
+    concurrency: publish-${{ inputs.registry }}-${{ inputs.library }}
+    env:
+      LIBRARY: ${{ inputs.library }}
+      RELEASE_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        if: inputs.registry == 'crates.io'
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        if: inputs.registry == 'crates.io'
+        with:
+          toolchain: 1.99.1
+      - name: Publish crate
+        if: inputs.registry == 'crates.io'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          : "${CARGO_REGISTRY_TOKEN:?Missing crates.io token}"
+          cargo publish --locked -p "$LIBRARY"
+      - uses: actions/download-artifact@v8
+        if: inputs.registry == 'npm'
+        with:
+          name: npm-tarballs
+          path: dist
+      - uses: actions/setup-node@v7
+        if: inputs.registry == 'npm'
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Publish tested npm archive
+        if: inputs.registry == 'npm'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          : "${NODE_AUTH_TOKEN:?Missing npm token}"
+          name="$LIBRARY"
+          if [[ "$name" == eviltransform ]]; then name=eviltransform-fast; fi
+          npm publish "dist/$name-$RELEASE_VERSION.tgz" --ignore-scripts --access public
+      - uses: actions/download-artifact@v8
+        if: inputs.registry == 'pypi'
+        with:
+          pattern: python-*
+          merge-multiple: true
+          path: archives
+      - name: Select tested Python distributions
+        if: inputs.registry == 'pypi'
+        env:
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          : "${PYPI_API_TOKEN:?Missing PyPI token}"
+          name="$LIBRARY"
+          if [[ "$name" == eviltransform ]]; then name=eviltransform_fast; fi
+          mkdir dist
+          cp archives/"$name-$RELEASE_VERSION"-*.whl "archives/$name-$RELEASE_VERSION.tar.gz" dist/
+          test "$(find dist -name '*.whl' | wc -l)" -eq 5
+          test "$(find dist -name '*.tar.gz' | wc -l)" -eq 1
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        if: inputs.registry == 'pypi'
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          attestations: false
