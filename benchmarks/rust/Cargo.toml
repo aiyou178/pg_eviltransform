@@ -1,0 +1,19 @@
+[package]
+name = "library-benchmarks"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+eviltransform = { path = "../../packages/eviltransform/rust" }
+jenksbins = { path = "../../packages/jenksbins/rust" }
+coordtransform = "=0.4.0"
+gcj02 = "=0.1.0"
+ckmeans = "=2.2.0"
+natural-breaks = "=0.2.0"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"

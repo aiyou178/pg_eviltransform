@@ -1,8 +1,6 @@
-mod china_bounds;
-pub mod coord;
-pub mod ewkb;
+pub use eviltransform::{coord, ewkb};
+pub use jenksbins as jenks;
 pub mod gserialized;
-pub mod jenks;
 
 #[cfg(all(test, feature = "extension"))]
 pub mod pg_test {
@@ -2572,6 +2570,8 @@ mod extension {
         #[pg_test]
         fn test_jenksbins_outlier_cancellation_and_window_aggregate() {
             for sql in [
+                "SELECT ST_JenksBins(ARRAY[1,2,3,100,101,102,1e300]::double precision[], 3) = ARRAY[3,102,1e300]::double precision[]",
+                "SELECT ST_JenksBins(v, 4, true) = ARRAY[-1e300,1,100,1e300]::double precision[] FROM unnest(ARRAY[-1e300,1,2,3,100,101,102,1e300]::double precision[]) v",
                 "SELECT ST_JenksBins(ARRAY[0.0, 1000000001.0, 1000000002.0, 1000000003.0, 1000000010.0, 1000000011.0, 1000000012.0]::double precision[], 3) = ARRAY[0.0, 1000000003.0, 1000000012.0]::double precision[]",
                 "SELECT ST_JenksBins(ARRAY[-1000000000.0, 0.0, 1.0, 2.0, 10.0, 11.0, 12.0, 1000000000.0]::double precision[], 4) = ARRAY[-1000000000.0, 2.0, 12.0, 1000000000.0]::double precision[]",
                 "SELECT ST_JenksBins(v, 3) = ARRAY[0.0, 1000000003.0, 1000000012.0]::double precision[] FROM unnest(ARRAY[0.0, 1000000001.0, 1000000002.0, 1000000003.0, 1000000010.0, 1000000011.0, 1000000012.0]::double precision[]) v",

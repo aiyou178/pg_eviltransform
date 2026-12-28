@@ -25,7 +25,7 @@ jobs:
         with:
           toolchain: 1.99.1
       - name: Run Rust unit tests
-        run: cargo test --lib
+        run: cargo test --locked -p pg_eviltransform -p eviltransform -p jenksbins
 
   benchmark-postgres:
     strategy:

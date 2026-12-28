@@ -1,0 +1,44 @@
+{
+  "name": "jenksbins",
+  "version": "0.1.0",
+  "description": "Fisher-Jenks natural breaks using WebAssembly",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aiyou178/pg_eviltransform.git",
+    "directory": "packages/jenksbins/typescript"
+  },
+  "keywords": [
+    "statistics",
+    "classification",
+    "jenks",
+    "clustering",
+    "gis"
+  ],
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "node ../../../scripts/build-npm.mjs jenksbins",
+    "prepack": "npm run build"
+  }
+}

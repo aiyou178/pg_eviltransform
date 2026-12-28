@@ -1,0 +1,16 @@
+[package]
+name = "eviltransform-python"
+version = "0.1.0"
+edition = "2024"
+description = "Native Python bindings for eviltransform"
+license = "MIT"
+repository = "https://github.com/aiyou178/pg_eviltransform"
+publish = false
+
+[lib]
+name = "eviltransform_fast"
+crate-type = ["cdylib"]
+
+[dependencies]
+core_eviltransform = { package = "eviltransform", path = "../rust" }
+pyo3 = { version = "=0.29.2", features = ["abi3-py311"] }

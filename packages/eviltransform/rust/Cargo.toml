@@ -1,0 +1,10 @@
+[package]
+name = "eviltransform"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Batch and scalar WGS-84, GCJ-02 and BD-09 coordinate transformations"
+license = "MIT"
+repository = "https://github.com/aiyou178/pg_eviltransform"
+keywords = ["gis", "wgs84", "gcj02", "bd09", "coordinates"]
+categories = ["science::geo"]

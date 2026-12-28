@@ -38,6 +38,7 @@ const CORE_MAX_LNG: f64 = 117.5;
 /// latitude band (`q = floor((lng - 72.0) * 1024.0)`). Single-span bands duplicate
 /// span 0 in slot 1 so both slots are checked branchlessly in one 64-bit load
 /// (99.4% hit rate across the region, including Xinjiang, Yunnan, and Tibet).
+#[rustfmt::skip]
 static BAND_SPANS: [[[u16; 2]; 2]; N_BANDS] = [
     [[38461, 38535], [38461, 38535]], [[38362, 38664], [38362, 38664]], [[38033, 38664], [38033, 38664]],
     [[37858, 38672], [37858, 38672]], [[37752, 39005], [37752, 39005]], [[37573, 39019], [37573, 39019]],
@@ -232,6 +233,7 @@ static BAND_SPANS: [[[u16; 2]; 2]; N_BANDS] = [
 ];
 
 /// Packed `(start << 3) | len` into `OVERFLOW_SPANS` for bands with 3+ spans (`0` otherwise).
+#[rustfmt::skip]
 static OVERFLOW_META: [u16; N_BANDS] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -284,6 +286,7 @@ static OVERFLOW_META: [u16; N_BANDS] = [
 ];
 
 /// Additional disjoint longitude spans `[lo_q, hi_q]` for bands with 3+ spans.
+#[rustfmt::skip]
 static OVERFLOW_SPANS: [[u16; 2]; 158] = [
     [29945, 30046], [28832, 28904], [36825, 36864], [29097, 29385], [28772, 29005], [29852, 30479],
     [29852, 30538], [36170, 36571], [29827, 30537], [49875, 50059], [49856, 50059], [49848, 50795],
@@ -318,19 +321,11 @@ static OVERFLOW_SPANS: [[u16; 2]; 158] = [
 /// Mainland China, Hong Kong, Macau, and Taiwan. Positive comparisons ensure `NaN`
 /// ordinates return `false`.
 #[inline(always)]
-pub(crate) fn in_china(lat: f64, lng: f64) -> bool {
-    if (lat >= CORE_MIN_LAT)
-        & (lat < CORE_MAX_LAT)
-        & (lng >= CORE_MIN_LNG)
-        & (lng < CORE_MAX_LNG)
-    {
+pub fn in_china(lat: f64, lng: f64) -> bool {
+    if (CORE_MIN_LAT..CORE_MAX_LAT).contains(&lat) & (CORE_MIN_LNG..CORE_MAX_LNG).contains(&lng) {
         return true;
     }
-    if !((lat >= MIN_LAT)
-        & (lat < MAX_LAT)
-        & (lng >= OUTER_MIN_LNG)
-        & (lng < OUTER_MAX_LNG))
-    {
+    if !((MIN_LAT..MAX_LAT).contains(&lat) & (OUTER_MIN_LNG..OUTER_MAX_LNG).contains(&lng)) {
         return false;
     }
     // SAFETY: `lat` is finite in [18.125, 53.625), so `(lat - 18.125) * 16.0` is in [0.0, 568.0)
@@ -397,19 +392,31 @@ mod tests {
             let meta = OVERFLOW_META[idx];
             let len = (meta & 7) as usize;
             let start = (meta >> 3) as usize;
-            assert!(start + len <= OVERFLOW_SPANS.len(), "band {idx} overflow OOB");
+            assert!(
+                start + len <= OVERFLOW_SPANS.len(),
+                "band {idx} overflow OOB"
+            );
 
             let mut spans = vec![(lo0, hi0)];
             if (lo1, hi1) != (lo0, hi0) {
                 assert!(hi1 - lo1 <= hi0 - lo0, "band {idx} span1 wider than span0");
                 spans.push((lo1, hi1));
             } else {
-                assert_eq!(len, 0, "band {idx} has overflow despite single primary span");
+                assert_eq!(
+                    len, 0,
+                    "band {idx} has overflow despite single primary span"
+                );
             }
             for &[elo, ehi] in &OVERFLOW_SPANS[start..start + len] {
                 assert!(elo <= ehi, "band {idx} overflow inverted");
-                assert!(elo >= min_q && ehi <= max_q, "band {idx} overflow out of outer lng");
-                assert!(ehi - elo <= hi1 - lo1, "band {idx} overflow wider than span1");
+                assert!(
+                    elo >= min_q && ehi <= max_q,
+                    "band {idx} overflow out of outer lng"
+                );
+                assert!(
+                    ehi - elo <= hi1 - lo1,
+                    "band {idx} overflow wider than span1"
+                );
                 spans.push((elo, ehi));
             }
             spans.sort_unstable();
@@ -431,7 +438,10 @@ mod tests {
         assert!(!in_china(39.5, OUTER_MIN_LNG.next_down()));
         assert!(!in_china(48.35, OUTER_MAX_LNG));
 
-        assert_eq!(((MAX_LAT.next_down() - MIN_LAT) * LAT_INV_STEP) as usize, N_BANDS - 1);
+        assert_eq!(
+            ((MAX_LAT.next_down() - MIN_LAT) * LAT_INV_STEP) as usize,
+            N_BANDS - 1
+        );
         assert_eq!(
             ((OUTER_MAX_LNG.next_down() - LNG_BASE) * LNG_SCALE) as u16,
             ((OUTER_MAX_LNG - LNG_BASE) * LNG_SCALE) as u16 - 1

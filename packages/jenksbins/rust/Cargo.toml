@@ -1,0 +1,10 @@
+[package]
+name = "jenksbins"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Fisher-Jenks natural breaks with weighted duplicate compression"
+license = "MIT"
+repository = "https://github.com/aiyou178/pg_eviltransform"
+keywords = ["gis", "jenks", "classification", "clustering", "statistics"]
+categories = ["algorithms"]

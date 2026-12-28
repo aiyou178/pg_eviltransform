@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 use std::cell::OnceCell;
 use std::collections::hash_map::RandomState;
 use std::fmt;
@@ -32,6 +34,10 @@ impl fmt::Display for JenksError {
 impl std::error::Error for JenksError {}
 
 pub type JenksResult<T> = Result<T, JenksError>;
+
+pub fn jenks_bins(values: &[f64], classes: i32, invert: bool) -> JenksResult<Vec<f64>> {
+    Ok(breaks_from_f64_slice(values, classes, invert)?.unwrap_or_default())
+}
 
 #[inline(always)]
 fn random_seed() -> u64 {
@@ -78,7 +84,7 @@ fn sortable_to_f64(sortable: u64) -> f64 {
 }
 
 /// Compact, cache-friendly open-addressing frequency table for finite `f64` values.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct JenksCounts {
     table: Vec<(u64, u64)>,
     mask: usize,
@@ -86,19 +92,6 @@ pub struct JenksCounts {
     grow_at: usize,
     seed: u64,
     total_count: u64,
-}
-
-impl Default for JenksCounts {
-    fn default() -> Self {
-        Self {
-            table: Vec::new(),
-            mask: 0,
-            distinct: 0,
-            grow_at: 0,
-            seed: 0,
-            total_count: 0,
-        }
-    }
 }
 
 impl JenksCounts {
@@ -238,7 +231,7 @@ impl JenksCounts {
                 pairs.push((f64_bits_to_sortable(key), count));
             }
         }
-        radix_sort_pairs(&mut pairs);
+        radix_sort_by_key(&mut pairs, |pair| pair.0);
         pairs
             .into_iter()
             .map(|(sortable, count)| (sortable_to_f64(sortable), count))
@@ -246,97 +239,48 @@ impl JenksCounts {
     }
 }
 
-fn radix_sort_u64(keys: &mut [u64]) {
+fn radix_sort_by_key<Item: Copy + Default>(keys: &mut [Item], key: impl Fn(&Item) -> u64) {
     if keys.len() <= 256 {
-        keys.sort_unstable();
+        keys.sort_unstable_by_key(key);
         return;
     }
-    let n = keys.len();
-    let mut scratch = vec![0u64; n];
-    let mut src_is_keys = true;
+    if keys.is_sorted_by_key(&key) {
+        return;
+    }
 
-    for shift in (0..64).step_by(8) {
-        let src: &[u64] = if src_is_keys { keys } else { &scratch };
-        let mut counts = [0usize; 256];
-        for &v in src {
-            counts[((v >> shift) & 0xff) as usize] += 1;
+    let mut offsets = [[0usize; 256]; 8];
+    for item in keys.iter() {
+        for (pass, byte) in offsets.iter_mut().zip(key(item).to_le_bytes()) {
+            pass[byte as usize] += 1;
         }
-        let first_bucket = ((src[0] >> shift) & 0xff) as usize;
-        if counts[first_bucket] == n {
+    }
+    let mut scratch = vec![Item::default(); keys.len()];
+    let mut original = true;
+    for (pass, buckets) in offsets.iter_mut().enumerate() {
+        let shift = 8 * pass;
+        if buckets[((key(&keys[0]) >> shift) & 255) as usize] == keys.len() {
             continue;
         }
-        let mut sum = 0usize;
-        for c in &mut counts {
-            let cur = *c;
-            *c = sum;
-            sum += cur;
+        let mut next = 0;
+        for bucket in buckets.iter_mut() {
+            let count = *bucket;
+            *bucket = next;
+            next += count;
         }
-        if src_is_keys {
-            for &v in keys.iter() {
-                let b = ((v >> shift) & 0xff) as usize;
-                let pos = counts[b];
-                counts[b] = pos + 1;
-                scratch[pos] = v;
-            }
+        let (source, target) = if original {
+            (&keys[..], &mut scratch[..])
         } else {
-            for &v in scratch.iter() {
-                let b = ((v >> shift) & 0xff) as usize;
-                let pos = counts[b];
-                counts[b] = pos + 1;
-                keys[pos] = v;
-            }
+            (&scratch[..], &mut keys[..])
+        };
+        for &value in source {
+            let bucket = &mut buckets[((key(&value) >> shift) & 255) as usize];
+            target[*bucket] = value;
+            *bucket += 1;
         }
-        src_is_keys = !src_is_keys;
+        original = !original;
     }
-    if !src_is_keys {
+    if !original {
         keys.copy_from_slice(&scratch);
-    }
-}
-
-fn radix_sort_pairs(pairs: &mut [(u64, u64)]) {
-    if pairs.len() <= 256 {
-        pairs.sort_unstable_by_key(|&(k, _)| k);
-        return;
-    }
-    let n = pairs.len();
-    let mut scratch = vec![(0u64, 0u64); n];
-    let mut src_is_pairs = true;
-
-    for shift in (0..64).step_by(8) {
-        let src: &[(u64, u64)] = if src_is_pairs { pairs } else { &scratch };
-        let mut counts = [0usize; 256];
-        for &(k, _) in src {
-            counts[((k >> shift) & 0xff) as usize] += 1;
-        }
-        let first_bucket = ((src[0].0 >> shift) & 0xff) as usize;
-        if counts[first_bucket] == n {
-            continue;
-        }
-        let mut sum = 0usize;
-        for c in &mut counts {
-            let cur = *c;
-            *c = sum;
-            sum += cur;
-        }
-        if src_is_pairs {
-            for &item in pairs.iter() {
-                let b = ((item.0 >> shift) & 0xff) as usize;
-                let pos = counts[b];
-                counts[b] = pos + 1;
-                scratch[pos] = item;
-            }
-        } else {
-            for &item in scratch.iter() {
-                let b = ((item.0 >> shift) & 0xff) as usize;
-                let pos = counts[b];
-                counts[b] = pos + 1;
-                pairs[pos] = item;
-            }
-        }
-        src_is_pairs = !src_is_pairs;
-    }
-    if !src_is_pairs {
-        pairs.copy_from_slice(&scratch);
     }
 }
 
@@ -392,8 +336,8 @@ impl JenksCollector {
                 if keys.is_empty() {
                     return Ok(None);
                 }
-                radix_sort_u64(&mut keys);
-                let mut values = Vec::with_capacity(keys.len().min(4096));
+                radix_sort_by_key(&mut keys, |&value| value);
+                let mut values = Vec::with_capacity(keys.len().min(DIRECT_SORT_THRESHOLD));
                 let mut cur = keys[0];
                 let mut cnt = 1u64;
                 for &k in &keys[1..] {
@@ -413,6 +357,31 @@ impl JenksCollector {
     }
 }
 
+fn small_integer_counts(values: &[f64]) -> Option<Vec<(f64, u64)>> {
+    if values.len() < 1024 || f64::from(values[0] as i32) != values[0] {
+        return None;
+    }
+    let radius = (values.len() / 8).min(2048);
+    let start = i64::from(values[0] as i32) - radius as i64;
+    let mut counts = vec![0u64; radius * 2 + 1];
+    for &value in values {
+        let integer = value as i32;
+        if f64::from(integer) != value {
+            return None;
+        }
+        let bucket = usize::try_from(i64::from(integer) - start).ok()?;
+        *counts.get_mut(bucket)? += 1;
+    }
+    Some(
+        counts
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, weight)| weight != 0)
+            .map(|(index, weight)| ((start + index as i64) as f64, weight))
+            .collect(),
+    )
+}
+
 pub fn breaks_from_f64_slice(
     values: &[f64],
     breaks: i32,
@@ -424,33 +393,43 @@ pub fn breaks_from_f64_slice(
     if values.is_empty() {
         return Ok(None);
     }
-    if values.len() <= DIRECT_SORT_THRESHOLD {
-        let mut keys = Vec::with_capacity(values.len());
-        for &v in values {
-            keys.push(f64_bits_to_sortable(finite_f64_key(v)?));
-        }
-        radix_sort_u64(&mut keys);
-        let mut pairs = Vec::with_capacity(keys.len().min(4096));
-        let mut cur = keys[0];
-        let mut cnt = 1u64;
-        for &k in &keys[1..] {
-            if k == cur {
-                cnt += 1;
-            } else {
-                pairs.push((sortable_to_f64(cur), cnt));
-                cur = k;
-                cnt = 1;
+    if breaks == 1 {
+        let mut edge = values[0];
+        for &value in values {
+            if !value.is_finite() {
+                return Err(JenksError::NonFiniteValue(value));
             }
+            edge = if invert {
+                edge.min(value)
+            } else {
+                edge.max(value)
+            };
         }
-        pairs.push((sortable_to_f64(cur), cnt));
+        return Ok(Some(vec![if edge == 0.0 { 0.0 } else { edge }]));
+    }
+    if let Some(pairs) = small_integer_counts(values) {
         return breaks_from_sorted_values(&pairs, breaks, invert);
     }
-
-    let mut counts = JenksCounts::with_capacity(values.len().min(4096));
-    for &v in values {
-        counts.push(v)?;
+    if values.len() >= 4096 {
+        let sample_size = (values.len() / 16).min(4096);
+        let (sample, rest) = values.split_at(sample_size);
+        let mut counts = JenksCounts::with_capacity(sample.len());
+        for &value in sample {
+            counts.push(value)?;
+        }
+        if counts.distinct_len() <= sample.len() * 3 / 4 {
+            for &value in rest {
+                counts.push(value)?;
+            }
+            return breaks_from_counts(&counts, breaks, invert);
+        }
     }
-    breaks_from_counts(&counts, breaks, invert)
+
+    let mut keys = Vec::with_capacity(values.len());
+    for &value in values {
+        keys.push(f64_bits_to_sortable(finite_f64_key(value)?));
+    }
+    JenksCollector::Direct(keys).into_breaks(breaks, invert)
 }
 
 pub fn breaks_from_values<I>(values: I, breaks: i32, invert: bool) -> JenksResult<Option<Vec<f64>>>
@@ -497,16 +476,43 @@ fn breaks_from_sorted_values(
     if distinct <= class_count {
         return Ok(Some(values.iter().map(|&(value, _)| value).collect()));
     }
-    if class_count == 1 {
-        let edge = if invert {
-            values[0].0
-        } else {
-            values[distinct - 1].0
-        };
-        return Ok(Some(vec![edge]));
+    let active = if class_count > 2 {
+        working_range(values, class_count)
+    } else {
+        0..distinct
+    };
+    let singletons = distinct - active.len();
+    let inner = weighted_jenks_edges(&values[active.clone()], class_count - singletons, invert)?;
+    if singletons == 0 {
+        return Ok(Some(inner));
     }
+    let mut edges = Vec::with_capacity(class_count);
+    edges.extend(values[..active.start].iter().map(|point| point.0));
+    edges.extend(inner);
+    edges.extend(values[active.end..].iter().map(|point| point.0));
+    Ok(Some(edges))
+}
 
-    weighted_jenks_edges(values, class_count, invert).map(Some)
+fn working_range(values: &[(f64, u64)], classes: usize) -> std::ops::Range<usize> {
+    const SINGLETON_RATIO: f64 = (1u128 << 96) as f64;
+    let mut start = 0;
+    let mut end = values.len();
+    for _ in 1..classes {
+        if values[start].0.abs() > values[end - 1].0.abs() {
+            start += 1;
+        } else {
+            end -= 1;
+        }
+    }
+    let radius = values[start].0.abs().max(values[end - 1].0.abs());
+    let limit = radius * SINGLETON_RATIO;
+    while start > 0 && values[start - 1].0.abs() <= limit {
+        start -= 1;
+    }
+    while end < values.len() && values[end].0.abs() <= limit {
+        end += 1;
+    }
+    start..end
 }
 
 #[derive(Clone, Copy, Default)]
@@ -583,9 +589,6 @@ impl ChanSegTree {
     }
 }
 
-/// Exact power-of-two exponent scaling factor so `max(|min|, |max|) * pow2` sits
-/// near `1.0` with zero mantissa rounding loss, preventing overflow/underflow
-/// across the full IEEE-754 finite range.
 fn power_of_two_scale(min: f64, max: f64) -> f64 {
     let max_abs = min.abs().max(max.abs());
     if max_abs == 0.0 {
@@ -718,6 +721,9 @@ fn weighted_jenks_edges(
     if class_count == 0 || class_count > n {
         return Err(JenksError::Internal("invalid Jenks class count"));
     }
+    if class_count == 1 {
+        return Ok(edges_from_splits(values, &[], invert));
+    }
 
     let oracle = VarianceOracle::new(values);
 
@@ -739,7 +745,7 @@ fn weighted_jenks_edges(
         return Ok(edges_from_splits(values, &[best_split], invert));
     }
 
-    let split_entries = (class_count - 1).checked_mul(n + 1);
+    let split_entries = (class_count - 2).checked_mul(n - class_count + 1);
     let internal_splits = if n > u32::MAX as usize
         || split_entries.is_none_or(|entries| entries > MAX_SPLIT_ENTRIES)
     {
@@ -772,41 +778,33 @@ fn matrix_dp_splits(
     let mut dp_prev = vec![f64::INFINITY; n + 1];
     let mut dp_cur = vec![f64::INFINITY; n + 1];
 
-    let max_row1 = n - (class_count - 1);
-    for i in 1..=max_row1 {
-        dp_prev[i] = oracle.cost(0, i);
+    let width = n - class_count + 1;
+    for (end, cell) in dp_prev.iter_mut().enumerate().take(width + 1).skip(1) {
+        *cell = oracle.cost(0, end);
     }
 
     // Rows 2..class_count store splits; the final row (class_count) only needs mid = n.
     let stored_rows = class_count - 2;
-    let stride = n + 1;
-    let mut splits = vec![0u32; stored_rows * stride];
-    let mut col_pool = Vec::with_capacity(n.saturating_mul(2).saturating_add(16));
+    let mut splits = vec![0u32; stored_rows * width];
+    let mut columns = vec![0usize; 2 * (width / ANCHOR_STRIDE)];
 
     for class_idx in 2..class_count {
-        let row_left = class_idx;
-        let row_right = n - (class_count - class_idx);
-        let row_offset = (class_idx - 2) * stride;
-        compute_dp_row_smawk_u32(
-            0,
-            row_left,
-            row_right,
-            class_idx - 1,
-            row_right - 1,
-            &dp_prev,
-            &mut dp_cur,
-            &mut splits[row_offset..row_offset + stride],
-            &mut col_pool,
+        let row_offset = (class_idx - 2) * width;
+        DpRow {
+            first: class_idx,
+            previous: &dp_prev,
+            costs: &mut dp_cur,
+            splits: &mut splits[row_offset..row_offset + width],
             oracle,
-        );
+        }
+        .solve(&mut columns);
         std::mem::swap(&mut dp_prev, &mut dp_cur);
     }
 
     // Final row (class_idx == class_count): only evaluate mid == n in O(n).
     let mut best_cost = f64::INFINITY;
     let mut last_split = class_count - 1;
-    for split in (class_count - 1)..n {
-        let prev = dp_prev[split];
+    for (split, &prev) in dp_prev.iter().enumerate().take(n).skip(class_count - 1) {
         if prev >= best_cost {
             break;
         }
@@ -821,8 +819,8 @@ fn matrix_dp_splits(
     internal_splits[class_count - 2] = last_split;
     let mut end = last_split;
     for class_idx in (2..class_count).rev() {
-        let split = splits[(class_idx - 2) * stride + end] as usize;
-        if split == 0 || split >= end {
+        let split = splits[(class_idx - 2) * width + (end - class_idx)] as usize;
+        if split < class_idx - 1 || split >= end {
             return Err(JenksError::Internal("failed to reconstruct Jenks classes"));
         }
         internal_splits[class_idx - 2] = split;
@@ -831,183 +829,148 @@ fn matrix_dp_splits(
     Ok(internal_splits)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compute_dp_row_smawk_u32(
-    base: usize,
-    row_left: usize,
-    row_right: usize,
-    col_left: usize,
-    col_right: usize,
-    dp_prev: &[f64],
-    dp_cur: &mut [f64],
-    split_row: &mut [u32],
-    col_pool: &mut Vec<usize>,
-    oracle: &VarianceOracle<'_>,
-) {
-    if row_left > row_right || col_left > col_right {
-        return;
-    }
-    col_pool.clear();
-    col_pool.extend(col_left..=col_right);
-    let col_end = col_pool.len();
-    smawk_rec_u32(
-        base,
-        row_left,
-        1,
-        row_right - row_left + 1,
-        0,
-        col_end,
-        col_pool,
-        dp_prev,
-        dp_cur,
-        split_row,
-        oracle,
-    );
+const ANCHOR_STRIDE: usize = 8;
+
+struct DpRow<'row, 'values> {
+    first: usize,
+    previous: &'row [f64],
+    costs: &'row mut [f64],
+    splits: &'row mut [u32],
+    oracle: &'row VarianceOracle<'values>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn smawk_rec_u32(
-    base: usize,
-    row_start: usize,
-    row_stride: usize,
-    row_count: usize,
-    col_start: usize,
-    col_end: usize,
-    col_pool: &mut Vec<usize>,
-    dp_prev: &[f64],
-    dp_cur: &mut [f64],
-    split_row: &mut [u32],
-    oracle: &VarianceOracle<'_>,
-) {
-    if row_count == 0 {
-        return;
-    }
-    if row_count == 1 {
-        let r = row_start;
-        let abs_r = base + r;
-        let mut best_cost = f64::INFINITY;
-        let mut best_c = col_pool[col_start];
-        for ci in col_start..col_end {
-            let c = unsafe { *col_pool.get_unchecked(ci) };
-            if c >= r {
-                break;
-            }
-            let prev = unsafe { *dp_prev.get_unchecked(c) };
-            if prev >= best_cost {
-                break;
-            }
-            let cost = prev + oracle.cost(base + c, abs_r);
-            if cost < best_cost {
-                best_cost = cost;
-                best_c = c;
-            }
+impl DpRow<'_, '_> {
+    fn solve(&mut self, columns: &mut [usize]) {
+        let last = self.first + self.splits.len() - 1;
+        let anchors = self.splits.len() / ANCHOR_STRIDE;
+        if anchors > 0 {
+            self.smawk(
+                self.first + ANCHOR_STRIDE - 1,
+                ANCHOR_STRIDE,
+                anchors,
+                self.first - 1..last,
+                columns,
+            );
         }
-        dp_cur[r] = best_cost;
-        split_row[r] = best_c as u32;
-        return;
-    }
 
-    let pool_mark = col_pool.len();
-    let (active_start, active_end) = if col_end - col_start > row_count {
-        let red_start = pool_mark;
-        let last_row = row_start + (row_count - 1) * row_stride;
-        for ci in col_start..col_end {
-            let c = unsafe { *col_pool.get_unchecked(ci) };
-            if c >= last_row {
-                break;
-            }
-            while col_pool.len() > red_start {
-                let k = col_pool.len() - red_start;
-                let r = row_start + (k - 1) * row_stride;
-                if c >= r {
-                    break;
-                }
-                let c_top = unsafe { *col_pool.get_unchecked(col_pool.len() - 1) };
-                let abs_r = base + r;
-                let v_new =
-                    unsafe { *dp_prev.get_unchecked(c) } + oracle.cost(base + c, abs_r);
-                let v_top =
-                    unsafe { *dp_prev.get_unchecked(c_top) } + oracle.cost(base + c_top, abs_r);
-                if v_new < v_top {
-                    col_pool.pop();
+        let mut stride = ANCHOR_STRIDE;
+        while stride > 1 {
+            let half = stride / 2;
+            let mut lower = self.first - 1;
+            let mut row = self.first + half - 1;
+            while row <= last {
+                let next = if row + half <= last {
+                    self.splits[row + half - self.first] as usize
                 } else {
+                    last - 1
+                };
+                let upper = next.min(row - 1);
+                let mut best = lower;
+                let mut minimum = self.previous[lower] + self.oracle.cost(lower, row);
+                for (split, &previous) in self
+                    .previous
+                    .iter()
+                    .enumerate()
+                    .take(upper + 1)
+                    .skip(lower + 1)
+                {
+                    let cost = previous + self.oracle.cost(split, row);
+                    if cost < minimum {
+                        minimum = cost;
+                        best = split;
+                    }
+                }
+                self.costs[row] = minimum;
+                self.splits[row - self.first] = best as u32;
+                lower = next;
+                row += stride;
+            }
+            stride = half;
+        }
+    }
+
+    fn smawk(
+        &mut self,
+        row_start: usize,
+        row_stride: usize,
+        row_count: usize,
+        candidates: impl Iterator<Item = usize>,
+        scratch: &mut [usize],
+    ) {
+        let (columns, rest) = scratch.split_at_mut(row_count);
+        let scores = &mut self.costs[..row_count];
+        let last_row = row_start + (row_count - 1) * row_stride;
+        let mut count = 0;
+        for column in candidates {
+            if column >= last_row {
+                break;
+            }
+            let mut pending = None;
+            while count > 0 {
+                let row = row_start + (count - 1) * row_stride;
+                if column >= row {
                     break;
                 }
+                let candidate = self.previous[column] + self.oracle.cost(column, row);
+                if candidate >= scores[count - 1] {
+                    break;
+                }
+                pending = Some(candidate);
+                count -= 1;
             }
-            if col_pool.len() - red_start < row_count {
-                col_pool.push(c);
-            }
-        }
-        (red_start, col_pool.len())
-    } else {
-        (col_start, col_end)
-    };
-
-    let odd_count = row_count / 2;
-    if odd_count > 0 {
-        smawk_rec_u32(
-            base,
-            row_start + row_stride,
-            row_stride * 2,
-            odd_count,
-            active_start,
-            active_end,
-            col_pool,
-            dp_prev,
-            dp_cur,
-            split_row,
-            oracle,
-        );
-    }
-
-    let mut col_lo = active_start;
-    let mut idx = 0usize;
-    while idx < row_count {
-        let r = row_start + idx * row_stride;
-        let abs_r = base + r;
-        let (search_lo, search_hi, next_lo) = if idx + 1 < row_count {
-            let target = split_row[r + row_stride] as usize;
-            let mut pos = col_lo;
-            while pos + 1 < active_end && unsafe { *col_pool.get_unchecked(pos) } < target {
-                pos += 1;
-            }
-            let found = if unsafe { *col_pool.get_unchecked(pos) } == target {
-                pos
-            } else {
-                col_pool[active_start..active_end]
-                    .binary_search(&target)
-                    .map(|off| active_start + off)
-                    .unwrap_or(active_end - 1)
-            };
-            (col_lo.min(found), col_lo.max(found), found)
-        } else {
-            (col_lo, active_end - 1, active_end - 1)
-        };
-
-        let mut best_cost = f64::INFINITY;
-        let mut best_c = unsafe { *col_pool.get_unchecked(search_lo) };
-        for pos in search_lo..=search_hi {
-            let c = unsafe { *col_pool.get_unchecked(pos) };
-            if c >= r {
-                break;
-            }
-            let prev = unsafe { *dp_prev.get_unchecked(c) };
-            if prev >= best_cost {
-                break;
-            }
-            let cost = prev + oracle.cost(base + c, abs_r);
-            if cost < best_cost {
-                best_cost = cost;
-                best_c = c;
+            if count < row_count {
+                let row = row_start + count * row_stride;
+                scores[count] = pending.unwrap_or_else(|| {
+                    if column < row {
+                        self.previous[column] + self.oracle.cost(column, row)
+                    } else {
+                        f64::INFINITY
+                    }
+                });
+                columns[count] = column;
+                count += 1;
             }
         }
-        dp_cur[r] = best_cost;
-        split_row[r] = best_c as u32;
-        col_lo = next_lo;
-        idx += 2;
-    }
 
-    col_pool.truncate(pool_mark);
+        let columns = &columns[..count];
+        if row_count > 1 {
+            self.smawk(
+                row_start + row_stride,
+                row_stride * 2,
+                row_count / 2,
+                columns.iter().copied(),
+                rest,
+            );
+        }
+
+        let mut lower = 0;
+        for index in (0..row_count).step_by(2) {
+            let row = row_start + index * row_stride;
+            let mut upper = count - 1;
+            if index + 1 < row_count {
+                let next = self.splits[row + row_stride - self.first] as usize;
+                upper = lower;
+                while columns[upper] < next {
+                    upper += 1;
+                }
+            }
+            let mut best_cost = f64::INFINITY;
+            let mut best = columns[lower];
+            for &column in &columns[lower..=upper] {
+                if column >= row || self.previous[column] >= best_cost {
+                    break;
+                }
+                let cost = self.previous[column] + self.oracle.cost(column, row);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best = column;
+                }
+            }
+            self.costs[row] = best_cost;
+            self.splits[row - self.first] = best as u32;
+            lower = upper;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1150,8 +1113,6 @@ fn compute_dp_row_bwd_cost_only(
     }
 }
 
-/// Hirschberg-style `O(n)`-space recursive split reconstruction for very large
-/// `(k - 1) * (n + 1)` problem sizes, supporting both weighted and unweighted data.
 fn hirschberg_splits(
     oracle: &VarianceOracle<'_>,
     l: usize,
@@ -1187,8 +1148,8 @@ fn hirschberg_splits(
     // Forward DP on [l, r) for k_left classes.
     let mut fwd_prev = vec![f64::INFINITY; m + 1];
     let mut fwd_cur = vec![f64::INFINITY; m + 1];
-    for i in 1..=(m - (k - 1)) {
-        fwd_prev[i] = oracle.cost(l, l + i);
+    for (end, cell) in fwd_prev.iter_mut().enumerate().take(m - k + 2).skip(1) {
+        *cell = oracle.cost(l, l + end);
     }
     for ci in 2..=k_left {
         let row_right = m - (k - ci);
@@ -1209,8 +1170,8 @@ fn hirschberg_splits(
     // Backward DP on [l, r) for k_right classes.
     let mut bwd_prev = vec![f64::INFINITY; m + 1];
     let mut bwd_cur = vec![f64::INFINITY; m + 1];
-    for i in (k - 1)..m {
-        bwd_prev[i] = oracle.cost(l + i, r);
+    for (start, cell) in bwd_prev.iter_mut().enumerate().take(m).skip(k - 1) {
+        *cell = oracle.cost(l + start, r);
     }
     for ci in 2..=k_right {
         let row_left = k - ci;
@@ -1249,6 +1210,145 @@ fn hirschberg_splits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_edges_follow_sql_conventions() {
+        let values = [11.0, 1.0, 2.0, 10.0, 2.0];
+        assert_eq!(jenks_bins(&values, 2, false).unwrap(), [2.0, 11.0]);
+        assert_eq!(jenks_bins(&values, 2, true).unwrap(), [1.0, 10.0]);
+        assert_eq!(
+            jenks_bins(&values, 5, true).unwrap(),
+            [1.0, 2.0, 10.0, 11.0]
+        );
+        assert_eq!(jenks_bins(&[], 1, false).unwrap(), Vec::<f64>::new());
+        assert_eq!(jenks_bins(&[], 0, false), Err(JenksError::InvalidBreaks));
+    }
+
+    #[test]
+    fn direct_histogram_and_hash_paths_agree_with_counts() {
+        let mixed = [f64::from(i32::MIN), f64::from(i32::MAX), -1.0, 5.0];
+        let mut wide = (0..70_000)
+            .map(|index| index as f64 / 11.0)
+            .collect::<Vec<_>>();
+        wide.reverse();
+        for data in [
+            [-25.0, -1.0, -0.0, 0.0, 8.0, 22.0].repeat(20_000),
+            [-2.5, -0.1, 0.0, 14.8, 22.3, 60.0].repeat(20_000),
+            mixed.repeat(1024),
+            wide,
+        ] {
+            let mut counts = JenksCounts::default();
+            for &value in &data {
+                counts.push(value).unwrap();
+            }
+            for invert in [true, false] {
+                assert_eq!(
+                    breaks_from_f64_slice(&data, 3, invert).unwrap(),
+                    breaks_from_counts(&counts, 3, invert).unwrap()
+                );
+            }
+        }
+        let mut invalid = vec![17.0; 100_000];
+        invalid.push(f64::INFINITY);
+        assert_eq!(
+            jenks_bins(&invalid, 4, false),
+            Err(JenksError::NonFiniteValue(f64::INFINITY))
+        );
+    }
+
+    #[test]
+    fn radix_order_matches_unstable_sort_with_constant_bytes() {
+        for length in [257, 1_000, 16_385] {
+            for mask in [u64::MAX, 0xFF00, 0x00FF_FF00_0000_FF00, 0] {
+                let mut values = (0..length)
+                    .map(|index| hash_u64(index, 42) as u64 & mask)
+                    .collect::<Vec<_>>();
+                let mut expected = values.clone();
+                expected.sort_unstable();
+                radix_sort_by_key(&mut values, |&value| value);
+                assert_eq!(values, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn single_class_validates_the_whole_input_and_normalizes_zero() {
+        for invert in [false, true] {
+            let edge = jenks_bins(&[-0.0], 1, invert).unwrap()[0];
+            assert_eq!(edge.to_bits(), 0);
+            for invalid in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+                assert!(matches!(
+                    jenks_bins(&[1.0, -2.0, invalid, 12.0], 1, invert),
+                    Err(JenksError::NonFiniteValue(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn hybrid_smawk_covers_short_rows_and_partial_anchor_blocks() {
+        for length in [
+            3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 257,
+        ] {
+            let data = (0..length)
+                .map(|index| {
+                    let position = (index * index + index) as f64 / 17.0;
+                    (position, 1 + index as u64 * 93 % 7)
+                })
+                .collect::<Vec<_>>();
+            let oracle = VarianceOracle::new(&data);
+            for classes in [3, 4, 7, 10, length - 1] {
+                if classes > length {
+                    continue;
+                }
+                let splits = matrix_dp_splits(&oracle, length, classes).unwrap();
+                assert_eq!(splits.len(), classes - 1);
+                assert!(splits.windows(2).all(|pair| pair[0] < pair[1]));
+                let actual = total_split_cost(&oracle, &splits, length);
+                let expected = brute_force_dp_cost(&oracle, length, classes);
+                assert!(
+                    (actual - expected).abs() < 1e-11 * expected.max(1.0),
+                    "length={length}, classes={classes}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn many_classes_only_need_a_narrow_split_table() {
+        let mut values: Vec<_> = (0..20_000).map(|index| f64::from(index * 2)).collect();
+        values[4710] = values[4709] + 0.25;
+        let mut upper = values.clone();
+        upper.remove(4709);
+        let mut lower = values.clone();
+        lower.remove(4710);
+        assert_eq!(jenks_bins(&values, 19_999, false).unwrap(), upper);
+        assert_eq!(jenks_bins(&values, 19_999, true).unwrap(), lower);
+    }
+
+    #[test]
+    fn distribution_changes_after_sampling_do_not_change_results() {
+        for length in [4095, 4096, 10_000, 65_537] {
+            let mut data: Vec<_> = (0..length)
+                .map(|index| {
+                    if index < length / 2 {
+                        0.125
+                    } else {
+                        index as f64 / 17.0
+                    }
+                })
+                .collect();
+            let expected = jenks_bins(&data, 7, false).unwrap();
+            data.reverse();
+            assert_eq!(jenks_bins(&data, 7, false).unwrap(), expected);
+            data.reverse();
+            data.push(f64::NEG_INFINITY);
+            assert_eq!(
+                jenks_bins(&data, 7, false),
+                Err(JenksError::NonFiniteValue(f64::NEG_INFINITY))
+            );
+        }
+    }
 
     fn unwrap_breaks(values: &[f64], breaks: i32, invert: bool) -> Vec<f64> {
         breaks_from_values(values.iter().copied(), breaks, invert)
@@ -1317,8 +1417,46 @@ mod tests {
     }
 
     #[test]
+    fn isolated_extremes_do_not_underflow_the_remaining_costs() {
+        for unit in [f64::from_bits(1), 1e-200, 1.0, 1e100] {
+            let data = [
+                -f64::MAX,
+                unit,
+                2.0 * unit,
+                3.0 * unit,
+                100.0 * unit,
+                101.0 * unit,
+                102.0 * unit,
+                f64::MAX.next_down(),
+                f64::MAX,
+            ];
+            assert_eq!(
+                jenks_bins(&data, 5, false).unwrap(),
+                [data[0], data[3], data[6], data[7], data[8]]
+            );
+            assert_eq!(
+                unwrap_breaks(&data, 5, true),
+                [data[0], data[1], data[4], data[7], data[8]]
+            );
+            assert_eq!(
+                unwrap_breaks(&data, 4, false),
+                [data[0], data[6], data[7], data[8]]
+            );
+            assert_eq!(unwrap_breaks(&data, 3, false), [data[0], data[6], data[8]]);
+        }
+    }
+
+    #[test]
     fn outlier_catastrophic_cancellation_regression() {
-        let outlier1 = [0.0, 1e9 + 1.0, 1e9 + 2.0, 1e9 + 3.0, 1e9 + 10.0, 1e9 + 11.0, 1e9 + 12.0];
+        let outlier1 = [
+            0.0,
+            1e9 + 1.0,
+            1e9 + 2.0,
+            1e9 + 3.0,
+            1e9 + 10.0,
+            1e9 + 11.0,
+            1e9 + 12.0,
+        ];
         assert_eq!(
             unwrap_breaks(&outlier1, 3, false),
             vec![0.0, 1e9 + 3.0, 1e9 + 12.0]
@@ -1415,20 +1553,19 @@ mod tests {
     fn brute_force_dp_cost(oracle: &VarianceOracle<'_>, n: usize, k: usize) -> f64 {
         let mut dp_prev = vec![f64::INFINITY; n + 1];
         let mut dp_cur = vec![f64::INFINITY; n + 1];
-        for i in 1..=n {
-            dp_prev[i] = oracle.cost(0, i);
+        for (end, cost) in dp_prev.iter_mut().enumerate().skip(1) {
+            *cost = oracle.cost(0, end);
         }
         for ci in 2..=k {
             dp_cur.fill(f64::INFINITY);
-            for j in ci..=n {
-                let mut best = f64::INFINITY;
-                for s in (ci - 1)..j {
-                    let c = dp_prev[s] + oracle.cost(s, j);
-                    if c < best {
-                        best = c;
-                    }
-                }
-                dp_cur[j] = best;
+            for (end, cost) in dp_cur.iter_mut().enumerate().skip(ci) {
+                *cost = dp_prev
+                    .iter()
+                    .enumerate()
+                    .take(end)
+                    .skip(ci - 1)
+                    .map(|(split, previous)| previous + oracle.cost(split, end))
+                    .fold(f64::INFINITY, f64::min);
             }
             std::mem::swap(&mut dp_prev, &mut dp_cur);
         }
@@ -1518,9 +1655,7 @@ mod tests {
         let full_span = [-1e308, -0.99e308, -0.98e308, 0.98e308, 0.99e308, 1e308];
         assert_eq!(unwrap_breaks(&full_span, 2, false), vec![-0.98e308, 1e308]);
 
-        let asymmetric_span = [
-            -0.1e308, -0.09e308, -0.08e308, 1.73e308, 1.74e308, 1.75e308,
-        ];
+        let asymmetric_span = [-0.1e308, -0.09e308, -0.08e308, 1.73e308, 1.74e308, 1.75e308];
         assert_eq!(
             unwrap_breaks(&asymmetric_span, 2, false),
             vec![-0.08e308, 1.75e308]
@@ -1549,7 +1684,9 @@ mod tests {
     fn smawk_matches_bruteforce_on_adversarial_float_inputs() {
         let cases: Vec<Vec<(f64, u64)>> = vec![
             // Large offset with unit spacing (triggers Chan fallback).
-            (0..28).map(|i| (1e15 + (i as f64), 1 + (i as u64 % 5))).collect(),
+            (0..28)
+                .map(|i| (1e15 + (i as f64), 1 + (i as u64 % 5)))
+                .collect(),
             // Tight clusters plus extreme positive/negative outliers.
             {
                 let mut vals = vec![(-1e12, 1)];
@@ -1564,7 +1701,12 @@ mod tests {
             },
             // Tiny ULP-level increments around 1.0.
             (0..24)
-                .map(|i| (1.0 + (i as f64) * 1e-13, if i % 4 == 0 { 10_000 } else { 1 }))
+                .map(|i| {
+                    (
+                        1.0 + (i as f64) * 1e-13,
+                        if i % 4 == 0 { 10_000 } else { 1 },
+                    )
+                })
                 .collect(),
             // Subnormal / tiny exponent values.
             (1..=20).map(|i| ((i as f64) * 1e-305, i as u64)).collect(),

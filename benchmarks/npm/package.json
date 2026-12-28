@@ -1,0 +1,15 @@
+{
+  "name": "library-benchmarks",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@isvend/coord-transform": "0.0.11",
+    "@urschrei/ckmeans": "2.2.0",
+    "ckmeans": "2.1.0",
+    "coordtransform": "2.2.1",
+    "eviltransform": "0.2.2",
+    "gcoord": "1.0.8",
+    "simple-statistics": "8.0.1",
+    "wasm-spatial-core": "0.11.1"
+  }
+}
